@@ -122,7 +122,8 @@ def _parser() -> argparse.ArgumentParser:
         "project-agents",
         parents=[common],
         help="agents/<name>/AGENT.md rendered with concrete models into PROJECT/.claude/agents "
-        "and PROJECT/.opencode/agents; prints the written files, relative to PROJECT",
+        "and PROJECT/.opencode/agents, plus PROJECT/.opencode/opencode.jsonc with the fast "
+        "model for explore; prints the written files, relative to PROJECT",
     )
     project_agents.add_argument("project", type=_existing_dir, metavar="PROJECT")
     project_agents.add_argument(

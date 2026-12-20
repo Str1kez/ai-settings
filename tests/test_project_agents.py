@@ -4,6 +4,7 @@ concrete models inside the project, kept out of its git history.
 The templates come from a fixture repo, so the tests don't depend on which
 templates the real repo holds."""
 
+import json
 import re
 import shutil
 from pathlib import Path
@@ -82,6 +83,19 @@ def _split(path: Path) -> tuple[dict[str, Any], str, str]:
 
 CLAUDE_DIR = ".claude/agents"
 OPENCODE_DIR = ".opencode/agents"
+OPENCODE_CONFIG = ".opencode/opencode.jsonc"
+
+
+def _add_fast_agent(repo: Path) -> None:
+    write(repo / "agents/runner/AGENT.md", _template("runner", "fast", "low"))
+    git_track(repo, "agents")
+
+
+def _opencode_config(project: Path) -> dict[str, Any]:
+    text = (project / OPENCODE_CONFIG).read_text(encoding="utf-8")
+    assert text.startswith("// managed-by: ai-settings\n")
+    value: dict[str, Any] = json.loads(text.split("\n", 1)[1])
+    return value
 
 
 def test_claude_models_become_marked_project_agents_with_the_level_recorded(
@@ -387,3 +401,91 @@ def test_file_that_lost_its_marker_is_foreign_on_rerun(repo: Path, home: Path, p
     assert code == 0 and code_after_removal == 0
     assert reviewer.read_text(encoding="utf-8") == unmarked
     assert "reviewer.md" in log
+
+
+def test_opencode_explore_uses_the_fast_model_and_stays_out_of_git(repo: Path, home: Path, project: Path) -> None:
+    _add_fast_agent(repo)
+
+    for _ in range(2):
+        code, _ = _init(
+            repo,
+            home,
+            project,
+            "--opencode-models",
+            f"{OPENCODE_FLAG},fast=openai/mini",
+        )
+        assert code == 0
+
+    config = _opencode_config(project)
+    assert config["agents"]["explore"]["model"] == "openai/mini"
+    top = project.parent.parent
+    exclude = (top / ".git/info/exclude").read_text(encoding="utf-8").splitlines()
+    assert exclude.count(f"/services/api/{OPENCODE_CONFIG}") == 1
+    status = git(top, home, "status", "--porcelain", "--untracked-files=all")
+    assert ".opencode/opencode.jsonc" not in status
+
+
+def test_opencode_explore_follows_the_fast_model_on_rerun(repo: Path, home: Path, project: Path) -> None:
+    _add_fast_agent(repo)
+    _init(repo, home, project, "--opencode-models", f"{OPENCODE_FLAG},fast=openai/mini")
+
+    code, _ = _init(repo, home, project, "--opencode-models", "fast=openai/tiny")
+    assert code == 0
+    assert _opencode_config(project)["agents"]["explore"]["model"] == "openai/tiny"
+    assert _split(project / OPENCODE_DIR / "runner.md")[0]["model"] == "openai/tiny"
+
+    code, _ = _init(repo, home, project)
+    assert code == 0
+    assert _opencode_config(project)["agents"]["explore"]["model"] == "openai/tiny"
+
+
+def test_foreign_opencode_project_config_is_left_alone_and_reported(repo: Path, home: Path, project: Path) -> None:
+    _add_fast_agent(repo)
+    foreign = '{"theme": "dark"}\n'
+    write(project / OPENCODE_CONFIG, foreign)
+
+    code, log = _init(repo, home, project, "--opencode-models", f"{OPENCODE_FLAG},fast=openai/mini")
+
+    assert code == 0
+    assert (project / OPENCODE_CONFIG).read_text(encoding="utf-8") == foreign
+    assert OPENCODE_CONFIG in log and "not generated" in log
+    exclude = (project.parent.parent / ".git/info/exclude").read_text(encoding="utf-8")
+    assert OPENCODE_CONFIG not in exclude
+
+
+def test_explore_model_set_in_a_root_config_is_respected_and_our_config_is_removed(
+    repo: Path, home: Path, project: Path
+) -> None:
+    _add_fast_agent(repo)
+    _init(repo, home, project, "--opencode-models", f"{OPENCODE_FLAG},fast=openai/mini")
+    assert (project / OPENCODE_CONFIG).is_file()
+    write(
+        project / "opencode.jsonc",
+        '// mine\n{\n  "agents": {"explore": {"model": "user/model"}}\n}\n',
+    )
+
+    code, log = _init(repo, home, project)
+
+    assert code == 0
+    assert not (project / OPENCODE_CONFIG).exists()
+    assert "agents.explore.model" in log and "opencode.jsonc" in log
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        '{\n  // "agents": {"explore": {"model": "user/model"}}\n  "agents": {"explore": {"description": "search"}}\n}',
+        '{"note": "\\"agents\\": {\\"explore\\": {\\"model\\": \\"user/model\\"}}"}',
+        '{"agents": [{"explore": {"model": "user/model"}}]}',
+    ],
+)
+def test_non_explore_model_settings_do_not_hold_our_config_back(
+    repo: Path, home: Path, project: Path, config: str
+) -> None:
+    _add_fast_agent(repo)
+    write(project / "opencode.json", config)
+
+    code, _ = _init(repo, home, project, "--opencode-models", f"{OPENCODE_FLAG},fast=openai/mini")
+
+    assert code == 0
+    assert _opencode_config(project)["agents"]["explore"]["model"] == "openai/mini"

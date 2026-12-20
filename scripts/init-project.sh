@@ -25,7 +25,8 @@ Usage: $0 [--cursor] [--claude-models SPEC] [--opencode-models SPEC] [PATH]
 In a terminal, a harness without a flag is asked for: whether to create its
 agents (only when it has none yet) and a model for each level still missing.
 A rerun without these flags updates the agents already there and keeps their models.
-Project agents are personal: they are kept out of git through .git/info/exclude.
+Project agents and the generated OpenCode config are personal: they are kept out of git
+through .git/info/exclude.
 EOF
 }
 
