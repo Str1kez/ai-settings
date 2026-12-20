@@ -32,21 +32,24 @@ OpenCode читает скиллы и из `~/.agents/skills`, и из `~/.claud
 
 Первая строка frontmatter — комментарий `# managed-by: ai-settings`. Такой файл принадлежит установщику: следующий прогон его перезапишет, а рендер агента, удалённого из репы, удалит. Правки в нём пропадут. Файл без метки установщик не трогает, а если его имя совпало с агентом репы, уносит в `backups/<ts>/`.
 
-### Своя модель для агента
+### Модель агента
 
-Проще всего положить проектного агента через `init-project.sh --opencode-models`. Руками поверх markdown-агента модель задаётся в JSON-конфиге. Глобально — в `~/.config/opencode/opencode.jsonc`, для одного проекта — в `opencode.json` или `opencode.jsonc` в его корне:
+У глобальных агентов в markdown модели нет: они работают на модели вызвавшего. Прибить глобального агента к модели можно в `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "agent": {
-    "code-reviewer": { "model": "opencode/claude-opus-5-5" },
-    "coder": { "model": "opencode/claude-sonnet-5-5" }
+  "agents": {
+    "code-reviewer": { "model": "<provider>/<model>" }
   }
 }
 ```
 
-Список моделей — `opencode models`. Так можно задать `model`. То, что задаёт рендер, из JSON не переопределить: `description`, `mode`, правила `permissions` и промпт. OpenCode читает JSON-конфиги раньше markdown-агентов, и markdown ложится сверху. Так устроено в исходниках OpenCode, документация порядок не описывает.
+В OpenCode V2 ключ называется `agents`, а не `agent`. Список моделей — `opencode models`.
+
+Проектным агентам модель пишет `init-project.sh` прямо во frontmatter `.opencode/agents/<name>.md`: уровни `frontier`, `standard` и `fast` из `agents/*/AGENT.md` превращаются в конкретные модели. Дублировать её в JSON не нужно: markdown-агент ложится поверх JSON, и его `model` побеждает. В проекте JSON-конфиг нужен только встроенному субагенту `explore`, у которого своего markdown нет: `agents.explore.model` в `.opencode/opencode.jsonc`, см. [гайд нового проекта](new-project.md#проектные-агенты).
+
+То, что задаёт рендер, из JSON не переопределить: `description`, `mode`, правила `permissions`, `model` проектного агента и промпт. OpenCode читает JSON-конфиги раньше markdown-агентов, и markdown ложится сверху. Так устроено в исходниках OpenCode, документация порядок не описывает.
 
 ## Проверка
 
@@ -58,7 +61,7 @@ opencode debug skill    # скиллы
 
 ## Проект
 
-Проектный `AGENTS.md` OpenCode читает сам, его создаёт [`init-project.sh`](new-project.md). Он же кладёт проектных агентов с моделями в `.opencode/agents/`, см. [гайд нового проекта](new-project.md#проектные-агенты). Руками модель агента для одного проекта задаётся в `opencode.json` в корне проекта, пример выше. Этот файл скрипт не создаёт: пустой конфиг ничего не настраивает.
+Проектный `AGENTS.md` OpenCode читает сам, его создаёт [`init-project.sh`](new-project.md). Он же кладёт проектных агентов с моделями в `.opencode/agents/` и пишет `.opencode/opencode.jsonc` с моделью уровня `fast` для встроенного `explore`, см. [гайд нового проекта](new-project.md#проектные-агенты). Сгенерированный конфиг помечен `// managed-by: ai-settings` и уходит в `.git/info/exclude`. Свой `agents.explore.model` в `opencode.json(c)` проекта скрипт не перекрывает: если он задан там, побеждает он.
 
 ## Обновление
 

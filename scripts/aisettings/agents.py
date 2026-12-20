@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import NamedTuple, Union
 
-from aisettings import log, tracked
+from aisettings import log, opencode, tracked
 from aisettings.fs import Fs, SyncError, link_target
 
 # Claude Code tool -> OpenCode v2 permission action. In OpenCode, edit covers
@@ -79,8 +79,8 @@ def sync(fs: Fs, repo: Path, home: Path) -> None:
         f"{agent.name}.md": _render_claude(agent, _GLOBAL_CLAUDE_MODELS.get(agent.level, _INHERIT)) for agent in agents
     }
     _sync_renders(fs, home / _CLAUDE_AGENTS, claude)
-    opencode = {f"{agent.name}.md": _render_opencode(agent) for agent in agents}
-    _sync_renders(fs, home / _OPENCODE_AGENTS, opencode)
+    opencode_renders = {f"{agent.name}.md": _render_opencode(agent) for agent in agents}
+    _sync_renders(fs, home / _OPENCODE_AGENTS, opencode_renders)
 
 
 def parse_models(spec: str, harness: str) -> dict[str, str]:
@@ -116,7 +116,7 @@ def sync_project(
     repo: Path,
     project: Path,
     claude: dict[str, str] | None,
-    opencode: dict[str, str] | None,
+    opencode_models: dict[str, str] | None,
 ) -> list[Path]:
     """Write the templates as agents with concrete models into the project's
     harness dirs. A harness is synced when its flags are given (not None) or
@@ -128,7 +128,7 @@ def sync_project(
     needed = sorted({agent.level for agent in agents})
     harnesses = (
         ("claude", claude, _PROJECT_CLAUDE_AGENTS),
-        ("opencode", opencode, _PROJECT_OPENCODE_AGENTS),
+        ("opencode", opencode_models, _PROJECT_OPENCODE_AGENTS),
     )
     bound: list[tuple[str, Path, dict[str, str]]] = []
     missing: list[tuple[str, str]] = []
@@ -162,6 +162,8 @@ def sync_project(
         else:
             renders = {f"{a.name}.md": _render_opencode(a, models[a.level]) for a in agents}
         ours += _sync_project_dir(fs, project, rel_dir, renders)
+        if harness == "opencode":
+            ours += opencode.sync_project_explore(fs, project, models.get("fast"))
     return ours
 
 
