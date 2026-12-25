@@ -4,6 +4,9 @@ The map is plain data:
 - ``data/rule_map/rules_a.json`` lists every requirement of the installed
   global rules version A: stable ID, source version and place, group,
   observable behaviour, and a scenario or a manual check.
+- ``data/rule_map/rules_a_baseline.json`` is the independent list of A rule
+  IDs and the A version they belong to. It catches a requirement removed from
+  both rules_a.json and plan_b.json at once.
 - ``data/rule_map/plan_b.json`` records the planned destination and status of
   each A rule in the new version plus requirements that A never had. A plan is
   not a result: confirmed outcomes are loaded from a separate file.
@@ -24,6 +27,7 @@ from typing import Any
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data" / "rule_map"
 RULES_FILE = "rules_a.json"
+BASELINE_FILE = "rules_a_baseline.json"
 PLAN_FILE = "plan_b.json"
 STATUSES = ("preserved", "merged", "moved", "removed", "changed")
 STAGES = ("B", "C", "D")
@@ -88,9 +92,19 @@ class NewRequirement:
 
 
 @dataclass(frozen=True)
+class RuleBaseline:
+    version: str
+    package_version: str
+    rule_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class RuleMap:
     version: str
+    package_version: str
+    base_version: str
     target_version: str
+    baseline: RuleBaseline
     groups: dict[str, str]
     rules: tuple[Rule, ...]
     plan: tuple[PlanEntry, ...]
@@ -209,6 +223,20 @@ def _dict_list(document: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return [item for item in raw if isinstance(item, dict)]
 
 
+def _load_baseline(data_dir: Path) -> RuleBaseline:
+    path = data_dir / BASELINE_FILE
+    if not path.exists():
+        return RuleBaseline(version="", package_version="", rule_ids=())
+    document = _read_json(path)
+    raw_ids = document.get("rule_ids")
+    rule_ids = tuple(_text(item) for item in raw_ids) if isinstance(raw_ids, list) else ()
+    return RuleBaseline(
+        version=_text(document.get("version")),
+        package_version=_text(document.get("package_version")),
+        rule_ids=rule_ids,
+    )
+
+
 def load_rule_map(directory: Path | str = DEFAULT_DATA_DIR) -> RuleMap:
     data_dir = Path(directory)
     rules_doc = _read_json(data_dir / RULES_FILE)
@@ -222,7 +250,10 @@ def load_rule_map(directory: Path | str = DEFAULT_DATA_DIR) -> RuleMap:
 
     return RuleMap(
         version=_text(rules_doc.get("version")),
+        package_version=_text(rules_doc.get("package_version")),
+        base_version=_text(plan_doc.get("base_version")),
         target_version=_text(plan_doc.get("target_version")),
+        baseline=_load_baseline(data_dir),
         groups=groups,
         rules=tuple(_rule_from_dict(item) for item in _dict_list(rules_doc, "rules")),
         plan=tuple(_plan_entry_from_dict(item) for item in _dict_list(plan_doc, "entries")),
@@ -260,6 +291,8 @@ def _validate_rules(rule_map_data: RuleMap) -> list[str]:
     errors: list[str] = []
     if not rule_map_data.version:
         errors.append("map has no source version")
+    if not rule_map_data.package_version:
+        errors.append("map has no package version")
     if not rule_map_data.rules:
         errors.append("map has no rules")
 
@@ -314,8 +347,48 @@ def _validate_change(
             errors.append(f"{context}: changed without expected difference")
 
 
+def _validate_baseline(rule_map_data: RuleMap) -> list[str]:
+    errors: list[str] = []
+    baseline = rule_map_data.baseline
+    if not baseline.version:
+        errors.append("baseline has no version")
+    elif baseline.version != rule_map_data.version:
+        errors.append(f"baseline version {baseline.version!r} != map version {rule_map_data.version!r}")
+    if not baseline.package_version:
+        errors.append("baseline has no package version")
+    elif baseline.package_version != rule_map_data.package_version:
+        errors.append(
+            f"baseline package version {baseline.package_version!r}"
+            f" != map package version {rule_map_data.package_version!r}"
+        )
+    if not baseline.rule_ids:
+        errors.append("baseline has no rule ids")
+
+    baseline_ids: set[str] = set()
+    for rule_id in baseline.rule_ids:
+        if not rule_id:
+            errors.append("baseline has empty rule id")
+            continue
+        if rule_id in baseline_ids:
+            errors.append(f"duplicate baseline id: {rule_id}")
+        baseline_ids.add(rule_id)
+
+    map_ids = {rule.id for rule in rule_map_data.rules if rule.id}
+    for rule_id in sorted(baseline_ids - map_ids):
+        errors.append(f"missing original rule: {rule_id} is absent from the map")
+    for rule_id in sorted(map_ids - baseline_ids):
+        errors.append(f"rule not in baseline: {rule_id}")
+    return errors
+
+
 def _validate_plan(rule_map_data: RuleMap) -> list[str]:
     errors: list[str] = []
+    if not rule_map_data.base_version:
+        errors.append("plan has no base version")
+    elif rule_map_data.base_version != rule_map_data.version:
+        errors.append(f"plan base version {rule_map_data.base_version!r} != map version {rule_map_data.version!r}")
+    if not rule_map_data.target_version:
+        errors.append("plan has no target version")
     known_ids = {rule.id for rule in rule_map_data.rules}
     planned_ids: set[str] = set()
 
@@ -404,6 +477,7 @@ def _validate_outcomes(rule_map_data: RuleMap, outcomes: ConfirmedOutcomes) -> l
 def validate_rule_map(rule_map_data: RuleMap, outcomes: ConfirmedOutcomes | None = None) -> list[str]:
     """Return every problem of the map; an empty list means the map is valid."""
     errors = _validate_rules(rule_map_data)
+    errors.extend(_validate_baseline(rule_map_data))
     errors.extend(_validate_plan(rule_map_data))
     errors.extend(_validate_new_requirements(rule_map_data))
     if outcomes is not None:

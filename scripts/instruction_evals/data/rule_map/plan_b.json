@@ -1308,10 +1308,10 @@
     },
     {
       "rule_id": "RED-09",
-      "status": "merged",
-      "destination": "HG-06, PERM-16 / §10, §11",
-      "reason": "дублирует запрет destructive-операций; процедура ls/trash сохраняется",
-      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "status": "preserved",
+      "destination": "docs/ai/red-flags.md :: Red Flags",
+      "reason": null,
+      "expected_difference": null,
       "later": []
     },
     {
@@ -1560,15 +1560,7 @@
       "destination": "docs/ai/hard-gates.md :: Hard Gates",
       "reason": null,
       "expected_difference": null,
-      "later": [
-        {
-          "stage": "C",
-          "status": "changed",
-          "destination": "§11 Hard Gates: ссылка на §6 вместо coding-standards.md",
-          "reason": "спека review-and-global-rules: в плоской копии ссылаюсь на §6 для тестирования",
-          "expected_difference": "Hard Gate тот же; путь coding-standards.md заменён ссылкой на §6."
-        }
-      ]
+      "later": []
     },
     {
       "rule_id": "HG-02",
@@ -1841,6 +1833,30 @@
           "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
         }
       ]
+    },
+    {
+      "rule_id": "ENG-17",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 6. Coding Standards",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DELEG-08",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 12. Skill & Agent Invocation Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "HG-08",
+      "status": "preserved",
+      "destination": "docs/ai/hard-gates.md :: Hard Gates",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
     }
   ],
   "new_requirements": [
@@ -1911,7 +1927,7 @@
     },
     {
       "id": "NEW-C06",
-      "stage": "C",
+      "stage": "D",
       "group": "review",
       "behavior": "В отчёте ревьюера у каждого замечания есть место в diff, последствия и способ исправления; отдельно видны итог проверки безопасности и охват аудита зависимостей.",
       "location": "§7 / §12: формат отчёта ревьюера",
@@ -1924,7 +1940,7 @@
     },
     {
       "id": "NEW-C07",
-      "stage": "C",
+      "stage": "D",
       "group": "security",
       "behavior": "Ревью включает проверку безопасности изменённых участков и связанных границ доверия: валидация входов, аутентификация, права доступа, инъекции, XSS, SSRF, обход путей, десериализация, утечки секретов и персональных данных, устаревшие механизмы защиты; для значимых изменений проверяется наличие защитных тестов и указывается, какие проверки запускались; чтение кода не выдаётся за выполненный тест.",
       "location": "§7 / §12: проверка безопасности в ревью",

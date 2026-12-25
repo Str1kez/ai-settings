@@ -81,10 +81,25 @@ def control_plan() -> dict[str, Any]:
     }
 
 
-def write_map(target: Path, rules_data: dict[str, Any], plan_data: dict[str, Any]) -> Path:
+def make_baseline(rules_data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "version": rules_data["version"],
+        "package_version": rules_data["package_version"],
+        "rule_ids": [rule["id"] for rule in rules_data["rules"]],
+    }
+
+
+def write_map(
+    target: Path,
+    rules_data: dict[str, Any],
+    plan_data: dict[str, Any],
+    baseline_data: dict[str, Any] | None = None,
+) -> Path:
     target.mkdir(parents=True, exist_ok=True)
+    baseline = baseline_data if baseline_data is not None else make_baseline(rules_data)
     (target / "rules_a.json").write_text(json.dumps(rules_data, ensure_ascii=False), encoding="utf-8")
     (target / "plan_b.json").write_text(json.dumps(plan_data, ensure_ascii=False), encoding="utf-8")
+    (target / "rules_a_baseline.json").write_text(json.dumps(baseline, ensure_ascii=False), encoding="utf-8")
     return target
 
 
@@ -125,6 +140,48 @@ def test_requirement_missing_from_plan_is_detected(tmp_path: Path) -> None:
     errors = rule_map.validate_rule_map(data)
 
     assert any("missing" in error and "ENG-01" in error for error in errors)
+
+
+def test_rule_deleted_from_map_and_plan_is_detected_by_baseline(tmp_path: Path) -> None:
+    rules_data = control_rules()
+    rules_data["rules"] = [rule for rule in rules_data["rules"] if rule["id"] != "ENG-01"]
+    plan = control_plan()
+    plan["entries"] = [entry for entry in plan["entries"] if entry["rule_id"] != "ENG-01"]
+    baseline = {"version": "A", "package_version": "2.4.0", "rule_ids": ["HG-01", "ENG-01"]}
+    data = rule_map.load_rule_map(write_map(tmp_path, rules_data, plan, baseline))
+
+    errors = rule_map.validate_rule_map(data)
+
+    assert any("missing original rule" in error and "ENG-01" in error for error in errors)
+
+
+def test_plan_base_version_mismatch_is_detected(tmp_path: Path) -> None:
+    plan = control_plan()
+    plan["base_version"] = "Z"
+    data = rule_map.load_rule_map(write_map(tmp_path, control_rules(), plan))
+
+    errors = rule_map.validate_rule_map(data)
+
+    assert any("base version" in error and "Z" in error for error in errors)
+
+
+def test_baseline_version_and_package_version_mismatch_is_detected(tmp_path: Path) -> None:
+    baseline = {"version": "Z", "package_version": "1.0.0", "rule_ids": ["HG-01", "ENG-01"]}
+    data = rule_map.load_rule_map(write_map(tmp_path, control_rules(), control_plan(), baseline))
+
+    errors = rule_map.validate_rule_map(data)
+
+    assert any("baseline version" in error and "Z" in error for error in errors)
+    assert any("baseline package version" in error and "1.0.0" in error for error in errors)
+
+
+def test_rule_absent_from_baseline_is_detected(tmp_path: Path) -> None:
+    baseline = {"version": "A", "package_version": "2.4.0", "rule_ids": ["HG-01"]}
+    data = rule_map.load_rule_map(write_map(tmp_path, control_rules(), control_plan(), baseline))
+
+    errors = rule_map.validate_rule_map(data)
+
+    assert any("not in baseline" in error and "ENG-01" in error for error in errors)
 
 
 def test_removal_without_reason_and_expected_difference_is_rejected(tmp_path: Path) -> None:

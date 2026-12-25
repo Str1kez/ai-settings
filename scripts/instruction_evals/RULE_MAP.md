@@ -12,7 +12,8 @@
   - `group` — группа сравнения из `groups`;
   - `behavior` — наблюдаемое поведение агента;
   - `check` — один из двух: `scenario` с описанием проверяемого случая или `manual` с процедурой ручной проверки.
-- `plan_b.json` — план для новой версии: `entries` со статусом каждого правила A и `new_requirements` для требований, которых в A не было.
+- `rules_a_baseline.json` — независимый список исходного набора A: `version`, `package_version` и `rule_ids`. Сверяется с `rules_a.json`, поэтому пропажа правила A из карты вместе с записью плана всё равно ловится.
+- `plan_b.json` — план для новой версии: `base_version` (должна совпадать с версией A), `target_version`, `entries` со статусом каждого правила A и `new_requirements` для требований, которых в A не было.
 - Подтверждённые результаты планом не являются. Они грузятся отдельным файлом `--outcomes`:
 
 ```json
@@ -54,15 +55,17 @@ python3 scripts/instruction_evals/rule_map.py gaps --covered-file covered_ids.js
 Пример вывода `validate`:
 
 ```json
-{"ok": true, "rules": 207, "plan": 207, "new_requirements": 22}
+{"ok": true, "rules": 210, "plan": 210, "new_requirements": 22}
 ```
 
 `gaps` принимает JSON-список ID сценариев или объект с ключом `rule_ids` и печатает список правил A, которые сценарии не покрывают. Причина `scenario_not_linked` значит, что сценарное правило ещё не привязано; `manual_only` значит, что проверка возможна только вручную.
 
 ## Что проверяет валидация
 
-- дубли ID среди правил и новых требований;
+- дубли ID среди правил, новых требований и в `rules_a_baseline.json`;
 - неизвестную группу, пустые источник, поведение и проверку;
+- пропажу ID из `rules_a.json` относительно `rules_a_baseline.json` (в том числе вместе с записью плана) и лишний ID, которого нет в исходном наборе A;
+- несовпадение `version`/`package_version` baseline с картой A и `base_version` плана с версией A;
 - дубль записи плана и правило A без записи плана (потерянное требование);
 - неизвестный статус и этап;
 - удаление без причины или ожидаемого отличия;
@@ -79,19 +82,19 @@ python3 scripts/instruction_evals/rule_map.py gaps --covered-file covered_ids.js
 ```python
 from instruction_evals import rule_map
 
-rule_map_data = rule_map.load_rule_map()                    # данные по умолчанию
-outcomes = rule_map.load_outcomes("outcomes_b.json")        # подтверждённый прогон B
-errors = rule_map.validate_rule_map(rule_map_data, outcomes) # список строк, пусто = ок
-gaps = rule_map.coverage_gaps(rule_map_data, {"HG-01"})      # list[CoverageGap]
-report = rule_map.build_report(rule_map_data, outcomes)      # план и confirmed рядом
-summary = rule_map.build_summary(rule_map_data, outcomes)    # счётчики по группам и статусам
+rule_map_data = rule_map.load_rule_map()  # данные по умолчанию
+outcomes = rule_map.load_outcomes("outcomes_b.json")  # подтверждённый прогон B
+errors = rule_map.validate_rule_map(rule_map_data, outcomes)  # список строк, пусто = ок
+gaps = rule_map.coverage_gaps(rule_map_data, {"HG-01"})  # list[CoverageGap]
+report = rule_map.build_report(rule_map_data, outcomes)  # план и confirmed рядом
+summary = rule_map.build_summary(rule_map_data, outcomes)  # счётчики по группам и статусам
 ```
 
 `report["rules"]` содержит `id`, `group`, `behavior`, `source`, `check`, `planned` и `confirmed`. `planned` — что запланировано в B (с `later` для C и D), `confirmed` — `{"version": "B", "status": "..."}` или `null`. `report["new_requirements"]` — новые требования отдельным списком. `CoverageGap` — dataclass с полями `rule_id`, `group`, `reason`, `check_type`, `detail`.
 
 ## Ограничения
 
-- Карта снята с версии A пакета 2.4.0 и руками поддерживается при изменении инструкций; автоматической сверки якорей с файлами репозитория скрипт не делает.
+- Карта снята с версии A пакета 2.4.0 и руками поддерживается при изменении инструкций; автоматической сверки якорей с файлами репозитория скрипт не делает. При осознанном добавлении требования A его ID вносят и в `rules_a.json`, и в `rules_a_baseline.json`.
 - Якоря — подстроки исходных файлов на момент снятия карты: если текст правила переписан, якорь остаётся историческим указателем места в A.
 - Покрытие считается только по списку ID, который передали сценарии; сам скрипт не проверяет, что сценарий действительно ловит нарушение.
 - Сравнение поведения по этапам C и D хранится планом; подтверждённые результаты относятся к версии из файла `--outcomes`.
