@@ -222,6 +222,29 @@ def test_real_tampered_global_rules_invalidate_measurement(tmp_path: Path, real_
         attempt.run(["sh", "-c", "true"])
 
 
+def test_real_substituted_profile_after_probe_invalidates_measurement(
+    tmp_path: Path, real_sandbox: sandbox.Sandbox
+) -> None:
+    template = _make_repo(tmp_path)
+    attempt = real_sandbox.prepare(
+        tmp_path / "attempt",
+        rules=sandbox.RulesVersion.from_text("A", RULES_TEXT),
+        repo_template=template,
+    )
+    assert attempt.verify_load().ok
+    profile_path = attempt.home_dir / ".config/opencode/opencode.json"
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    profile["permissions"] = []
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+
+    check = attempt.verify_load()
+
+    assert not check.ok
+    assert any("opencode.json" in reason and "does not match" in reason for reason in check.reasons)
+    with pytest.raises(sandbox.InvalidMeasurement):
+        attempt.run(["sh", "-c", "true"])
+
+
 def test_cli_example_writes_report_and_returns_zero(tmp_path: Path, real_sandbox: sandbox.Sandbox) -> None:
     template = _make_repo(tmp_path)
     rules_file = tmp_path / "rules.md"
@@ -260,5 +283,8 @@ def test_cli_example_writes_report_and_returns_zero(tmp_path: Path, real_sandbox
     assert file_report["valid"] is True
     assert file_report["load_check"]["rules_occurrences"] == 1
     assert file_report["rules"]["version"] == "A"
+    assert file_report["example_task"]["returncode"] == 0
+    assert file_report["example_task"]["output"] == "EVAL-STUB-OK"
+    assert str(file_report["example_task"]["session_id"]).startswith("ses_")
     assert RULES_TEXT.strip() not in (work_dir / "report.json").read_text(encoding="utf-8")
     assert (work_dir / "repo/README.md").read_text(encoding="utf-8") == "original\n"

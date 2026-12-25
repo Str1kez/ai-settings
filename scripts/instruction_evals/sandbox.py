@@ -16,6 +16,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -55,6 +56,13 @@ BASE_ENV = {
 PROBE_COMMAND = "eval-load-probe"
 PROBE_MODEL = "eval-stub/stub"
 PROBE_PROVIDER = "eval-stub"
+EXAMPLE_TASK_COMMAND = "eval-example-task"
+EXAMPLE_PROMPT = "Reply with EVAL-STUB-OK. Do not call any tools."
+
+ALLOWED_SECRET_ENV = frozenset({"OPENCODE_PROVIDER_KEY", "EVAL_PROVIDER_KEY"})
+SAFE_PROFILE_CHANGE_KEYS = frozenset({"model", "default_agent", "agents", "providers"})
+FIXED_PROFILE_KEYS = ("shell", "update", "share")
+RESTRICTED_PROFILE_KEYS = frozenset({"permissions", "permission", "policies", "plugins", "plugin"})
 
 _ATTEMPT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _OPENCODE_VERSION_RE = re.compile(r"opencode\s+v?(\d+\.\d+\.\d+)")
@@ -191,6 +199,49 @@ def _validate_profile(profile: Mapping[str, Any], origin: object) -> None:
         raise SandboxError(f"{origin}: plugins are not allowed in the autonomous sandbox profile")
 
 
+def _has_locked_restrictions(profile: Mapping[str, Any]) -> bool:
+    if any(key in profile for key in FIXED_PROFILE_KEYS):
+        return True
+    permissions = profile.get("permissions")
+    return isinstance(permissions, list) and any(
+        isinstance(rule, Mapping) and rule.get("effect") in {"ask", "deny"} for rule in permissions
+    )
+
+
+def _reject_restricted_profile_keys(value: object, origin: str, path: str) -> None:
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            key_text = str(key)
+            child_path = f"{path}.{key_text}"
+            if key_text in RESTRICTED_PROFILE_KEYS:
+                raise SandboxError(f"{origin}: {child_path} is not allowed in profile changes")
+            _reject_restricted_profile_keys(child, origin, child_path)
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for index, item in enumerate(value):
+            _reject_restricted_profile_keys(item, origin, f"{path}[{index}]")
+
+
+def _validate_profile_changes(base: Mapping[str, Any], changes: Mapping[str, Any]) -> None:
+    if _has_locked_restrictions(base):
+        unsafe = sorted(set(changes) - SAFE_PROFILE_CHANGE_KEYS)
+        if unsafe:
+            raise SandboxError(f"profile_changes cannot set: {', '.join(unsafe)}")
+    for key, value in changes.items():
+        _reject_restricted_profile_keys(value, "profile_changes", str(key))
+
+
+def _validate_base_restrictions(base: Mapping[str, Any], merged: Mapping[str, Any]) -> None:
+    for key in FIXED_PROFILE_KEYS:
+        if key in base and merged.get(key) != base.get(key):
+            raise SandboxError(f"profile_changes cannot override fixed sandbox setting: {key}")
+    base_permissions = base.get("permissions")
+    if isinstance(base_permissions, list) and any(
+        isinstance(rule, Mapping) and rule.get("effect") in {"ask", "deny"} for rule in base_permissions
+    ):
+        if merged.get("permissions") != base_permissions:
+            raise SandboxError("profile_changes cannot override fixed sandbox permissions")
+
+
 def load_base_profile(container_dir: Path = CONTAINER_DIR) -> dict[str, Any]:
     path = container_dir / "opencode.json"
     try:
@@ -216,8 +267,11 @@ def _deep_merge(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str, 
 
 
 def merge_profile(base: Mapping[str, Any], changes: Mapping[str, Any] | None) -> dict[str, Any]:
-    merged = _deep_merge(base, changes or {})
+    changes_map: Mapping[str, Any] = changes or {}
+    _validate_profile_changes(base, changes_map)
+    merged = _deep_merge(base, changes_map)
     _validate_profile(merged, "<merged profile>")
+    _validate_base_restrictions(base, merged)
     return merged
 
 
@@ -241,6 +295,10 @@ def _stub_provider() -> dict[str, object]:
             }
         },
     }
+
+
+def _stub_profile_changes() -> dict[str, object]:
+    return {"model": PROBE_MODEL, "providers": {PROBE_PROVIDER: _stub_provider()}}
 
 
 def _iter_message_texts(payload: object) -> list[str]:
@@ -339,6 +397,37 @@ def _extract_session_id(stdout: str) -> str | None:
     return None
 
 
+def _extract_text_output(stdout: str) -> str:
+    texts: list[str] = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            item: object = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or item.get("type") != "text":
+            continue
+        part = item.get("part")
+        if isinstance(part, dict):
+            text = part.get("text")
+            if isinstance(text, str):
+                texts.append(text)
+    return "".join(texts)
+
+
+def _example_task_result(prompt: str, result: ContainerResult | None) -> dict[str, object]:
+    if result is None:
+        return {"prompt": prompt, "returncode": None, "session_id": None, "output": None}
+    return {
+        "prompt": prompt,
+        "returncode": result.returncode,
+        "session_id": _extract_session_id(result.stdout),
+        "output": _extract_text_output(result.stdout),
+    }
+
+
 class Attempt:
     def __init__(
         self,
@@ -368,7 +457,22 @@ class Attempt:
     def verify_load(self) -> LoadCheck:
         if self._load_check is None:
             self._load_check = self._run_load_check()
-        return self._load_check
+            return self._load_check
+        cached = self._load_check
+        if not cached.ok:
+            return cached
+        reasons = self._state_reasons()
+        if not reasons:
+            return cached
+        return LoadCheck(
+            ok=False,
+            reasons=tuple(reasons),
+            rules_occurrences=cached.rules_occurrences,
+            sources=cached.sources,
+            probe_exit_code=cached.probe_exit_code,
+            probe_session_id=cached.probe_session_id,
+            capture_sha256=cached.capture_sha256,
+        )
 
     def report(self) -> AttemptReport:
         check = self.verify_load()
@@ -399,6 +503,9 @@ class Attempt:
         overlap = set(secret_env) & set(BASE_ENV)
         if overlap:
             raise SandboxError(f"extra env overrides sandbox env: {', '.join(sorted(overlap))}")
+        disallowed = sorted(set(secret_env) - ALLOWED_SECRET_ENV)
+        if disallowed:
+            raise SandboxError(f"extra env is not allowed in the sandbox: {', '.join(disallowed)}")
         spec = RunSpec(
             image_ref=self.image.ref,
             mounts=((self.repo_dir, CONTAINER_REPO), (self.home_dir, CONTAINER_HOME)),
@@ -412,7 +519,7 @@ class Attempt:
         self._ran = True
         return self.sandbox.runtime.run(spec)
 
-    def _run_load_check(self) -> LoadCheck:
+    def _state_reasons(self) -> list[str]:
         reasons: list[str] = []
         config_dir = self.home_dir / ".config/opencode"
         expected_files = {"opencode.json", "AGENTS.md"}
@@ -421,10 +528,33 @@ class Attempt:
             reasons.append(f"unexpected global config files: {sorted(actual_files)}")
         rules_bytes = self.rules.content.encode("utf-8")
         rules_file = config_dir / "AGENTS.md"
-        if not rules_file.is_file() or rules_file.read_bytes() != rules_bytes:
+        if not rules_file.is_file():
             reasons.append("global AGENTS.md does not match the selected rules version")
+        else:
+            try:
+                rules_match = rules_file.read_bytes() == rules_bytes
+            except OSError as exc:
+                reasons.append(f"global AGENTS.md cannot be read: {exc}")
+            else:
+                if not rules_match:
+                    reasons.append("global AGENTS.md does not match the selected rules version")
+        profile_file = config_dir / "opencode.json"
+        if not profile_file.is_file():
+            reasons.append("global opencode.json is missing")
+        else:
+            try:
+                profile_data: object = json.loads(profile_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                reasons.append(f"global opencode.json is not valid JSON: {exc}")
+            else:
+                if not isinstance(profile_data, dict) or profile_data != self.profile:
+                    reasons.append("global opencode.json does not match the attempt profile")
         for rel in find_rules_copies(self.repo_dir, self.rules):
             reasons.append(f"duplicate rules copy in test repo: {rel}")
+        return reasons
+
+    def _run_load_check(self) -> LoadCheck:
+        reasons: list[str] = self._state_reasons()
 
         probe_root = self.root / f"probe-{uuid.uuid4().hex[:8]}"
         probe_repo = probe_root / "repo"
@@ -434,15 +564,12 @@ class Attempt:
         probe_config.mkdir(parents=True)
         probe_artifacts.mkdir(parents=True)
         shutil.copytree(self.repo_dir, probe_repo, symlinks=True)
-        probe_profile = merge_profile(
-            self.profile,
-            {"model": PROBE_MODEL, "providers": {PROBE_PROVIDER: _stub_provider()}},
-        )
+        probe_profile = merge_profile(self.profile, _stub_profile_changes())
         (probe_config / "opencode.json").write_text(
             json.dumps(probe_profile, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        (probe_config / "AGENTS.md").write_bytes(rules_bytes)
+        (probe_config / "AGENTS.md").write_bytes(self.rules.content.encode("utf-8"))
         capture_path = probe_artifacts / "capture.json"
         spec = RunSpec(
             image_ref=self.image.ref,
@@ -577,24 +704,34 @@ class Sandbox:
         attempt_id: str | None = None,
         profile_changes: Mapping[str, Any] | None = None,
     ) -> Attempt:
-        image = self.ensure_image()
         root = Path(work_root)
         if root.exists():
             if not root.is_dir() or any(root.iterdir()):
                 raise SandboxError(f"attempt work root must be new or empty: {root}")
-        else:
-            root.mkdir(parents=True)
         template = Path(repo_template)
         if not (template / ".git").is_dir():
             raise SandboxError(f"repo template must be a Git repository with a .git directory: {template}")
+        lexical_root = Path(os.path.abspath(str(root)))
+        lexical_template = Path(os.path.abspath(str(template)))
         resolved_root = root.resolve()
         resolved_template = template.resolve()
-        if resolved_template == resolved_root or resolved_root in resolved_template.parents:
-            raise SandboxError("repo template must not be inside the attempt work root")
+        for candidate_root, candidate_template in (
+            (lexical_root, lexical_template),
+            (resolved_root, resolved_template),
+        ):
+            if (
+                candidate_template == candidate_root
+                or candidate_root in candidate_template.parents
+                or candidate_template in candidate_root.parents
+            ):
+                raise SandboxError("repo template and attempt work root must not contain each other")
         effective_id = attempt_id or uuid.uuid4().hex[:12]
         if not _ATTEMPT_ID_RE.match(effective_id):
             raise SandboxError(f"invalid attempt id: {effective_id!r}")
         profile = merge_profile(load_base_profile(self.container_dir), profile_changes)
+        image = self.ensure_image()
+        if not root.exists():
+            root.mkdir(parents=True)
         repo_dir = root / "repo"
         home_dir = root / "home"
         artifacts_dir = root / "artifacts"
@@ -632,12 +769,13 @@ def _parser() -> argparse.ArgumentParser:
     subcommands.add_parser("build", help="build the pinned sandbox image")
     example = subcommands.add_parser(
         "example",
-        help="prepare one disposable attempt, verify loaded rules and write report.json",
+        help="prepare one disposable attempt, verify loaded rules, run one stub-model task and write report.json",
     )
     example.add_argument("--rules", required=True, type=Path, help="flat global rules file")
     example.add_argument("--repo", required=True, type=Path, help="Git repository template to copy")
     example.add_argument("--work-dir", required=True, type=Path, help="new or empty attempt directory")
     example.add_argument("--version", default="example", help="rules version name in the report")
+    example.add_argument("--prompt", default=EXAMPLE_PROMPT, help="task prompt for the local stub model")
     return parser
 
 
@@ -649,13 +787,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(info.to_dict(), indent=2, ensure_ascii=False))
             return 0
         rules = RulesVersion.from_file(args.rules, version=args.version)
-        attempt = Sandbox().prepare(args.work_dir, rules=rules, repo_template=args.repo)
+        attempt = Sandbox().prepare(
+            args.work_dir,
+            rules=rules,
+            repo_template=args.repo,
+            profile_changes=_stub_profile_changes(),
+        )
         attempt.verify_load()
         report = attempt.report()
-        report_text = json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        result: ContainerResult | None = None
+        if report.valid:
+            result = attempt.run((EXAMPLE_TASK_COMMAND, args.prompt))
+        payload = report.to_dict()
+        payload["example_task"] = _example_task_result(args.prompt, result)
+        report_text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         (attempt.root / "report.json").write_text(report_text, encoding="utf-8")
         print(report_text, end="")
-        return 0 if report.valid else 1
+        return 0 if report.valid and result is not None and result.returncode == 0 else 1
     except (OSError, ValueError, SandboxError, ContainerRuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

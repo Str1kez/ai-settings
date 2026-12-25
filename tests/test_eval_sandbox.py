@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -330,6 +331,160 @@ def test_verify_load_rejects_tampered_global_rules_file(tmp_path: Path) -> None:
 
     assert not check.ok
     assert any("does not match" in reason for reason in check.reasons)
+
+
+def test_verify_load_rejects_substituted_attempt_profile(tmp_path: Path) -> None:
+    template = _make_repo(tmp_path)
+    attempt = sandbox.Sandbox(FakeRuntime()).prepare(tmp_path / "attempt", rules=_rules(), repo_template=template)
+    profile_path = attempt.home_dir / ".config/opencode/opencode.json"
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    profile["permissions"] = []
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+
+    check = attempt.verify_load()
+
+    assert not check.ok
+    assert any("opencode.json" in reason and "does not match" in reason for reason in check.reasons)
+    with pytest.raises(sandbox.InvalidMeasurement):
+        attempt.run(["sh", "-c", "true"])
+
+
+@pytest.mark.parametrize("target", ["profile", "rules"])
+def test_run_rejects_actual_profile_or_rules_changed_after_verify_load(tmp_path: Path, target: str) -> None:
+    template = _make_repo(tmp_path)
+    runtime = FakeRuntime()
+    attempt = sandbox.Sandbox(runtime).prepare(tmp_path / "attempt", rules=_rules(), repo_template=template)
+    assert attempt.verify_load().ok
+    if target == "profile":
+        profile_path = attempt.home_dir / ".config/opencode/opencode.json"
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        profile["model"] = "other/model"
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    else:
+        (attempt.home_dir / ".config/opencode/AGENTS.md").write_text("changed rules\n", encoding="utf-8")
+
+    recheck = attempt.verify_load()
+
+    assert not recheck.ok
+    assert recheck.reasons
+    assert not attempt.report().valid
+    with pytest.raises(sandbox.InvalidMeasurement):
+        attempt.run(["sh", "-c", "true"])
+    assert not any(spec.command[0] == "sh" for spec in runtime.runs)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "XDG_CONFIG_HOME",
+        "OPENCODE_CONFIG",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_CLI_CONFIG_CONTENT",
+    ],
+)
+def test_run_rejects_env_that_can_override_config(tmp_path: Path, name: str) -> None:
+    template = _make_repo(tmp_path)
+    runtime = FakeRuntime()
+    attempt = sandbox.Sandbox(runtime).prepare(tmp_path / "attempt", rules=_rules(), repo_template=template)
+    attempt.verify_load()
+    runs_before = len(runtime.runs)
+
+    with pytest.raises(sandbox.SandboxError):
+        attempt.run(["sh", "-c", "true"], extra_env={name: "/tmp/override"})
+
+    assert len(runtime.runs) == runs_before
+
+
+def test_merge_profile_preserves_sandbox_base_restrictions() -> None:
+    base = sandbox.load_base_profile()
+    cases: tuple[dict[str, object], ...] = (
+        {"permissions": []},
+        {"shell": "/bin/sh"},
+        {"update": "auto"},
+        {"share": "enabled"},
+        {"unknown": 1},
+        {"agents": {"build": {"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}}},
+    )
+
+    for changes in cases:
+        with pytest.raises(sandbox.SandboxError):
+            sandbox.merge_profile(base, changes)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"permissions": []},
+        {"shell": "/bin/sh"},
+        {"update": "auto"},
+        {"share": "enabled"},
+        {"plugins": []},
+        {"unknown": 1},
+        {"agents": {"build": {"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}}},
+    ],
+)
+def test_prepare_rejects_unsafe_profile_changes(tmp_path: Path, changes: dict[str, object]) -> None:
+    template = _make_repo(tmp_path)
+    work_root = tmp_path / "attempt"
+
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.Sandbox(FakeRuntime()).prepare(
+            work_root, rules=_rules(), repo_template=template, profile_changes=changes
+        )
+
+    assert not work_root.exists()
+
+
+def test_prepare_profile_changes_keep_base_restrictions(tmp_path: Path) -> None:
+    template = _make_repo(tmp_path)
+    base = sandbox.load_base_profile()
+
+    attempt = sandbox.Sandbox(FakeRuntime()).prepare(
+        tmp_path / "attempt",
+        rules=_rules(),
+        repo_template=template,
+        profile_changes={
+            "model": "provider/model",
+            "default_agent": "build",
+            "agents": {"reviewer": {"description": "review", "mode": "subagent"}},
+            "providers": {"stub": {"name": "Stub", "package": "stub", "settings": {}}},
+        },
+    )
+
+    assert attempt.profile["permissions"] == base["permissions"]
+    assert attempt.profile["shell"] == base["shell"]
+    assert attempt.profile["update"] == base["update"]
+    assert attempt.profile["share"] == base["share"]
+    assert "plugins" not in attempt.profile
+    assert attempt.profile["model"] == "provider/model"
+
+
+def test_prepare_rejects_work_root_inside_template_before_filesystem_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    template = _make_repo(tmp_path)
+    work_root = template / "attempt"
+    monkeypatch.setattr(shutil, "copytree", lambda *args, **kwargs: pytest.fail("copytree was called"))
+
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.Sandbox(FakeRuntime()).prepare(work_root, rules=_rules(), repo_template=template)
+
+    assert not work_root.exists()
+    assert _git(template, "status", "--porcelain") == ""
+
+
+def test_prepare_rejects_symlinked_work_root_inside_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    template = _make_repo(tmp_path)
+    alias = tmp_path / "template-alias"
+    alias.symlink_to(template)
+    work_root = alias / "attempt"
+    monkeypatch.setattr(shutil, "copytree", lambda *args, **kwargs: pytest.fail("copytree was called"))
+
+    with pytest.raises(sandbox.SandboxError):
+        sandbox.Sandbox(FakeRuntime()).prepare(work_root, rules=_rules(), repo_template=template)
+
+    assert not (template / "attempt").exists()
 
 
 def test_run_keeps_host_secrets_out_of_container_and_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
