@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fnmatch
 import hashlib
 import json
 import os
@@ -77,6 +78,7 @@ BASE_ENV = {
 }
 
 PROBE_COMMAND = "eval-load-probe"
+PROFILE_PROBE_COMMAND = "eval-profile-probe"
 PROBE_MODEL = "eval-stub/stub"
 PROBE_PROVIDER = "eval-stub"
 EXAMPLE_TASK_COMMAND = "eval-example-task"
@@ -89,6 +91,11 @@ RESTRICTED_PROFILE_KEYS = frozenset({"permissions", "permission", "policies", "p
 _ATTEMPT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _OPENCODE_VERSION_RE = re.compile(r"opencode\s+v?(\d+\.\d+\.\d+)")
 _INSTRUCTIONS_SOURCE_RE = re.compile(r"(?m)^Instructions from: (.+)$")
+_AVAILABLE_SKILLS_RE = re.compile(r"<available_skills>(.*?)</available_skills>", re.DOTALL)
+_SKILL_ID_RE = re.compile(r"<id>\s*([^<\s][^<]*?)\s*</id>")
+_ENV_REF_RE = re.compile(r"^\{env:[A-Za-z_][A-Za-z0-9_]*\}$")
+_SENSITIVE_KEY_RE = re.compile(r"(api[_-]?key|secret|token|password|authorization|headers?)", re.IGNORECASE)
+_FORBIDDEN_RUNTIME_KEYS = frozenset({"plugins", "plugin", "mcp", "mcp_servers", "policies", "permission", "headers"})
 _MAX_SCAN_BYTES = 5 * 1024 * 1024
 
 
@@ -157,6 +164,53 @@ class ImageInfo:
 
 
 @dataclass(frozen=True)
+class SettingCheck:
+    status: str
+    reasons: tuple[str, ...] = ()
+    checked: int = 0
+    denied: int = 0
+    excluded: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.status in {"verified", "not_configured"}
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {"status": self.status}
+        if self.reasons:
+            payload["reasons"] = list(self.reasons)
+        if self.checked:
+            payload["checked"] = self.checked
+        if self.denied:
+            payload["denied"] = self.denied
+        if self.excluded:
+            payload["excluded"] = self.excluded
+        return payload
+
+
+@dataclass(frozen=True)
+class ProfileCheck:
+    ok: bool
+    status: str
+    reasons: tuple[str, ...]
+    checks: Mapping[str, SettingCheck]
+    scope: str = "attempt_profile"
+    source: str = "base"
+    uses_stub: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ok": self.ok,
+            "status": self.status,
+            "scope": self.scope,
+            "source": self.source,
+            "uses_stub": self.uses_stub,
+            "reasons": list(self.reasons),
+            "checks": {name: check.to_dict() for name, check in self.checks.items()},
+        }
+
+
+@dataclass(frozen=True)
 class LoadCheck:
     ok: bool
     reasons: tuple[str, ...]
@@ -165,6 +219,7 @@ class LoadCheck:
     probe_exit_code: int
     probe_session_id: str | None
     capture_sha256: str | None
+    profile: ProfileCheck
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -175,6 +230,9 @@ class LoadCheck:
             "probe_exit_code": self.probe_exit_code,
             "probe_session_id": self.probe_session_id,
             "capture_sha256": self.capture_sha256,
+            "probe_model": PROBE_MODEL,
+            "probe_provider": PROBE_PROVIDER,
+            "uses_stub": True,
         }
 
 
@@ -186,11 +244,12 @@ class AttemptReport:
     rules_sha256: str
     profile_sha256: str
     load_check: LoadCheck
+    profile_check: ProfileCheck
     snapshot: ProfileSnapshot | None = None
 
     @property
     def valid(self) -> bool:
-        return self.load_check.ok
+        return self.load_check.ok and self.profile_check.ok
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -200,9 +259,14 @@ class AttemptReport:
             "rules": {"version": self.rules_version, "sha256": self.rules_sha256},
             "profile_sha256": self.profile_sha256,
             "load_check": self.load_check.to_dict(),
+            "profile_check": self.profile_check.to_dict(),
         }
         if self.snapshot is not None:
-            payload["profile_snapshot"] = self.snapshot.to_report_dict()
+            snapshot_payload = self.snapshot.to_report_dict()
+            source_sha = snapshot_payload.pop("rules_sha256", None)
+            if isinstance(source_sha, str):
+                snapshot_payload["source_agents_sha256"] = source_sha
+            payload["profile_snapshot"] = snapshot_payload
         return payload
 
 
@@ -315,6 +379,29 @@ def _parse_opencode_version(output: str) -> str:
     return match.group(1)
 
 
+def host_opencode_version(opencode: str = "opencode") -> str:
+    try:
+        proc = subprocess.run(
+            [opencode, "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError as exc:
+        raise SandboxError(f"cannot confirm host OpenCode version: {opencode} was not found") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxError(f"cannot confirm host OpenCode version: {opencode} --version timed out") from exc
+    except OSError as exc:
+        raise SandboxError(f"cannot confirm host OpenCode version: {exc}") from exc
+    if proc.returncode != 0:
+        raise SandboxError(f"cannot confirm host OpenCode version: {opencode} --version exited {proc.returncode}")
+    try:
+        return parse_version_output(proc.stdout + proc.stderr)
+    except OpencodePinError as exc:
+        raise SandboxError(f"cannot confirm host OpenCode version: {exc}") from exc
+
+
 def _stub_provider() -> dict[str, object]:
     return {
         "name": "Eval Stub",
@@ -332,6 +419,241 @@ def _stub_provider() -> dict[str, object]:
 
 def _stub_profile_changes() -> dict[str, object]:
     return {"model": PROBE_MODEL, "providers": {PROBE_PROVIDER: _stub_provider()}}
+
+
+def _is_sensitive_key(key: str) -> bool:
+    return bool(_SENSITIVE_KEY_RE.search(key))
+
+
+def _matches_redacted(expected: object, actual: object) -> bool:
+    if isinstance(expected, Mapping):
+        if not isinstance(actual, Mapping):
+            return False
+        for key, expected_value in expected.items():
+            key_text = str(key)
+            if key not in actual:
+                return False
+            actual_value = actual[key]
+            if _is_sensitive_key(key_text) and expected_value not in (None, "", {}, []):
+                if actual_value != "***":
+                    return False
+            elif isinstance(expected_value, str) and _ENV_REF_RE.match(expected_value):
+                if actual_value != "***":
+                    return False
+            elif not _matches_redacted(expected_value, actual_value):
+                return False
+        return True
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(expected) != len(actual):
+            return False
+        return all(_matches_redacted(item, actual[index]) for index, item in enumerate(expected))
+    if expected is None:
+        return actual is None
+    return bool(expected == actual)
+
+
+def _model_matches(expected: object, actual: object) -> bool:
+    if isinstance(expected, str) and "/" in expected:
+        provider, model = expected.split("/", 1)
+        return actual == {"providerID": provider, "model": model}
+    if isinstance(expected, str) and isinstance(actual, Mapping):
+        actual_provider = actual.get("providerID")
+        actual_model = actual.get("model")
+        return (
+            isinstance(actual_provider, str)
+            and isinstance(actual_model, str)
+            and expected == f"{actual_provider}/{actual_model}"
+        )
+    return bool(expected == actual)
+
+
+def _find_forbidden_keys(value: object, path: str = "") -> list[str]:
+    found: list[str] = []
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            key_text = str(key)
+            child_path = f"{path}.{key_text}" if path else key_text
+            if key_text in _FORBIDDEN_RUNTIME_KEYS:
+                found.append(child_path)
+            found.extend(_find_forbidden_keys(child, child_path))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.extend(_find_forbidden_keys(item, f"{path}[{index}]"))
+    return found
+
+
+def _unquote_frontmatter_value(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value
+
+
+def _split_frontmatter(text: str) -> tuple[list[str], str]:
+    lines = text.splitlines()
+    if lines and lines[0].strip() == "---":
+        end = next((index for index in range(1, len(lines)) if lines[index].strip() == "---"), None)
+        if end is not None:
+            return lines[1:end], "\n".join(lines[end + 1 :]).strip()
+    return [], text.strip()
+
+
+def _parse_markdown_agent_file(path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    frontmatter, body = _split_frontmatter(text)
+    result: dict[str, Any] = {"system": body, "permissions": []}
+    index = 0
+    while index < len(frontmatter):
+        line = frontmatter[index]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or line[0].isspace() or ":" not in line:
+            index += 1
+            continue
+        key, raw_value = line.split(":", 1)
+        key = key.strip()
+        value = raw_value.strip()
+        if key == "permissions":
+            if not value:
+                entries: list[dict[str, str]] = []
+                current: dict[str, str] | None = None
+                cursor = index + 1
+                while cursor < len(frontmatter):
+                    item_line = frontmatter[cursor]
+                    item_stripped = item_line.strip()
+                    if item_line and not item_line[0].isspace() and not item_stripped.startswith("-"):
+                        break
+                    if not item_stripped or item_stripped.startswith("#"):
+                        cursor += 1
+                        continue
+                    if item_stripped.startswith("- "):
+                        if current is not None:
+                            entries.append(current)
+                        current = {}
+                        item = item_stripped[2:].strip()
+                        if ":" in item:
+                            item_key, item_value = item.split(":", 1)
+                            current[item_key.strip()] = _unquote_frontmatter_value(item_value)
+                    elif current is not None and ":" in item_stripped:
+                        item_key, item_value = item_stripped.split(":", 1)
+                        current[item_key.strip()] = _unquote_frontmatter_value(item_value)
+                    cursor += 1
+                if current is not None:
+                    entries.append(current)
+                result["permissions"] = entries
+                index = cursor
+                continue
+            result["permissions"] = []
+        elif key in {"description", "mode", "name"}:
+            result[key] = _unquote_frontmatter_value(value)
+        index += 1
+    return result
+
+
+def _parse_skill_frontmatter(path: Path) -> dict[str, str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    frontmatter, _ = _split_frontmatter(text)
+    metadata: dict[str, str] = {}
+    for line in frontmatter:
+        if not line.strip() or line[0].isspace() or ":" not in line:
+            continue
+        key, raw_value = line.split(":", 1)
+        key = key.strip()
+        if key in {"name", "description"}:
+            metadata[key] = _unquote_frontmatter_value(raw_value)
+    return metadata
+
+
+def _expected_agents(config_dir: Path, profile: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    expected: dict[str, dict[str, Any]] = {}
+    configured = profile.get("agents")
+    if isinstance(configured, Mapping):
+        for raw_name, raw_agent in configured.items():
+            if not isinstance(raw_agent, Mapping):
+                continue
+            entry: dict[str, Any] = {"permissions": raw_agent.get("permissions", [])}
+            if isinstance(raw_agent.get("description"), str):
+                entry["description"] = raw_agent["description"]
+            if isinstance(raw_agent.get("mode"), str):
+                entry["mode"] = raw_agent["mode"]
+            expected[str(raw_name)] = entry
+    agents_dir = config_dir / "agents"
+    if agents_dir.is_dir():
+        for path in sorted(agents_dir.iterdir(), key=lambda item: item.name):
+            if path.name.startswith(".") or path.suffix != ".md" or not path.is_file():
+                continue
+            try:
+                expected[path.stem] = _parse_markdown_agent_file(path)
+            except OSError:
+                continue
+    return expected
+
+
+def _expected_skills(config_dir: Path) -> dict[str, str]:
+    skills: dict[str, str] = {}
+    root = config_dir / "skills"
+    if not root.is_dir():
+        return skills
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") or entry.name == "node_modules":
+            continue
+        if entry.is_file() and entry.suffix == ".md":
+            metadata = _parse_skill_frontmatter(entry)
+            skill_id = metadata.get("name") or entry.stem
+            skills[skill_id] = metadata.get("description", "")
+        elif entry.is_dir():
+            skill_file = entry / "SKILL.md"
+            if not skill_file.is_file():
+                continue
+            metadata = _parse_skill_frontmatter(skill_file)
+            skill_id = metadata.get("name") or entry.name
+            skills[skill_id] = metadata.get("description", "")
+    return skills
+
+
+def _match_rule_subsequence(actual: Sequence[object], expected: Sequence[object], start: int = 0) -> int | None:
+    cursor = start
+    for rule in expected:
+        matched = False
+        while cursor < len(actual):
+            if actual[cursor] == rule:
+                cursor += 1
+                matched = True
+                break
+            cursor += 1
+        if not matched:
+            return None
+    return cursor
+
+
+def _glob_matches(pattern: object, value: str) -> bool:
+    return isinstance(pattern, str) and fnmatch.fnmatchcase(value, pattern)
+
+
+def _skill_effect(rules: Sequence[object], skill_id: str) -> str | None:
+    effect: str | None = None
+    for rule in rules:
+        if not isinstance(rule, Mapping):
+            continue
+        action = rule.get("action")
+        resource = rule.get("resource")
+        rule_effect = rule.get("effect")
+        if isinstance(rule_effect, str) and _glob_matches(action, "skill") and _glob_matches(resource, skill_id):
+            effect = rule_effect
+    return effect
+
+
+def _capture_available_skills(payload: object) -> tuple[bool, set[str]]:
+    found = False
+    ids: set[str] = set()
+    for text in _iter_request_texts(payload):
+        for match in _AVAILABLE_SKILLS_RE.finditer(text):
+            found = True
+            for skill_id in _SKILL_ID_RE.findall(match.group(1)):
+                ids.add(skill_id.strip())
+    return found, ids
 
 
 def _iter_request_texts(payload: object) -> list[str]:
@@ -464,10 +786,15 @@ def _extract_text_output(stdout: str) -> str:
 
 
 def _example_task_result(prompt: str, result: ContainerResult | None) -> dict[str, object]:
-    if result is None:
-        return {"prompt": prompt, "returncode": None, "session_id": None, "output": None}
-    return {
+    base: dict[str, object] = {
         "prompt": prompt,
+        "stub": True,
+        "model": PROBE_MODEL,
+    }
+    if result is None:
+        return {**base, "returncode": None, "session_id": None, "output": None}
+    return {
+        **base,
         "returncode": result.returncode,
         "session_id": _extract_session_id(result.stdout),
         "output": _extract_text_output(result.stdout),
@@ -512,6 +839,13 @@ class Attempt:
         reasons = self._state_reasons()
         if not reasons:
             return cached
+        stale_profile = ProfileCheck(
+            ok=False,
+            status="unverified",
+            reasons=tuple(reasons),
+            checks={},
+            source=self._profile_source(),
+        )
         return LoadCheck(
             ok=False,
             reasons=tuple(reasons),
@@ -520,6 +854,7 @@ class Attempt:
             probe_exit_code=cached.probe_exit_code,
             probe_session_id=cached.probe_session_id,
             capture_sha256=cached.capture_sha256,
+            profile=stale_profile,
         )
 
     def report(self) -> AttemptReport:
@@ -531,6 +866,7 @@ class Attempt:
             rules_sha256=self.rules.sha256,
             profile_sha256=canonical_profile_sha256(self.profile),
             load_check=check,
+            profile_check=check.profile,
             snapshot=self.snapshot,
         )
 
@@ -692,6 +1028,7 @@ class Attempt:
         occurrences = 0
         sources: tuple[str, ...] = ()
         capture_bytes: bytes | None = None
+        capture_payload: object | None = None
         if capture_path.is_file():
             capture_bytes = capture_path.read_bytes()
             capture_sha = hashlib.sha256(capture_bytes).hexdigest()
@@ -703,19 +1040,381 @@ class Attempt:
             except (UnicodeDecodeError, ValueError) as exc:
                 reasons.append(f"load probe capture is not valid JSON: {exc}")
             else:
+                capture_payload = payload
                 occurrences, sources, capture_reasons = _analyze_capture(payload, self.rules)
                 reasons.extend(capture_reasons)
 
+        profile_check = self._run_profile_probe(capture_payload)
+        all_reasons = tuple(reasons) + (profile_check.reasons if not profile_check.ok else ())
         probe_session_id = _extract_session_id(result.stdout) if result is not None else None
         probe_exit_code = result.returncode if result is not None else -1
         return LoadCheck(
-            ok=not reasons,
-            reasons=tuple(reasons),
+            ok=not all_reasons and profile_check.ok,
+            reasons=all_reasons,
             rules_occurrences=occurrences,
             sources=sources,
             probe_exit_code=probe_exit_code,
             probe_session_id=probe_session_id,
             capture_sha256=capture_sha,
+            profile=profile_check,
+        )
+
+    def _profile_source(self) -> str:
+        return "snapshot" if self.snapshot is not None else "base"
+
+    def _unverified_profile(self, reasons: tuple[str, ...]) -> ProfileCheck:
+        return ProfileCheck(
+            ok=False,
+            status="unverified",
+            reasons=reasons,
+            checks={},
+            source=self._profile_source(),
+        )
+
+    def _run_profile_probe(self, capture_payload: object | None) -> ProfileCheck:
+        source = self._profile_source()
+        probe_root = self.root / f"profile-probe-{uuid.uuid4().hex[:8]}"
+        probe_repo = probe_root / "repo"
+        probe_home = probe_root / "home"
+        probe_config = probe_home / ".config/opencode"
+        probe_artifacts = probe_root / "artifacts"
+        probe_config.mkdir(parents=True)
+        probe_artifacts.mkdir(parents=True)
+        shutil.copytree(self.repo_dir, probe_repo, symlinks=True)
+        shutil.copytree(self.home_dir / ".config/opencode", probe_config, dirs_exist_ok=True)
+        spec = RunSpec(
+            image_ref=self.image.ref,
+            mounts=(
+                (probe_repo, CONTAINER_REPO),
+                (probe_home, CONTAINER_HOME),
+                (probe_artifacts, CONTAINER_ARTIFACTS),
+            ),
+            workdir=CONTAINER_REPO,
+            command=(PROFILE_PROBE_COMMAND, CONTAINER_ARTIFACTS),
+            env=dict(BASE_ENV),
+            secret_env={},
+            timeout=120.0,
+            name=f"eval-profile-{self.attempt_id}",
+        )
+        try:
+            result = self.sandbox.runtime.run(spec)
+        except ContainerTimeoutError as exc:
+            return self._unverified_profile((str(exc),))
+        if result.returncode != 0:
+            return self._unverified_profile((f"profile probe failed with exit code {result.returncode}",))
+
+        config_path = probe_artifacts / "profile-config.json"
+        agents_path = probe_artifacts / "profile-agents.json"
+        models_path = probe_artifacts / "profile-models.txt"
+        try:
+            config_info: object = json.loads(config_path.read_text(encoding="utf-8"))
+            agents_data: object = json.loads(agents_path.read_text(encoding="utf-8"))
+            models_text = models_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError, ValueError):
+            return self._unverified_profile(("profile probe output is missing or invalid",))
+        if not isinstance(config_info, dict) or not isinstance(agents_data, list):
+            return self._unverified_profile(("profile probe output has an unexpected shape",))
+        return self._verify_profile(config_info, agents_data, models_text, capture_payload, source)
+
+    def _verify_profile(
+        self,
+        config_info: Mapping[str, Any],
+        agents_data: Sequence[object],
+        models_text: str,
+        capture_payload: object | None,
+        source: str,
+    ) -> ProfileCheck:
+        config_dir = self.home_dir / ".config/opencode"
+        expected_agents = _expected_agents(config_dir, self.profile)
+        expected_skills = _expected_skills(config_dir)
+        if not expected_skills and self.snapshot is not None:
+            expected_skills = {name: "" for name in self.snapshot.skills}
+        checks: dict[str, SettingCheck] = {}
+
+        fixed_reasons: list[str] = []
+        fixed_checked = 0
+        for key in FIXED_PROFILE_KEYS:
+            if key in self.profile:
+                fixed_checked += 1
+                if config_info.get(key) != self.profile[key]:
+                    fixed_reasons.append(f"fixed setting '{key}' differs from the attempt profile")
+        checks["fixed_settings"] = SettingCheck(
+            status="mismatch" if fixed_reasons else ("verified" if fixed_checked else "not_configured"),
+            reasons=tuple(fixed_reasons),
+            checked=fixed_checked,
+        )
+
+        permissions_check = self._check_permissions(config_info, agents_data, expected_agents)
+        checks["permissions"] = permissions_check
+
+        for name in ("compaction", "experimental"):
+            if name not in self.profile:
+                checks[name] = SettingCheck(status="not_configured")
+                continue
+            if config_info.get(name) == self.profile[name]:
+                checks[name] = SettingCheck(status="verified", checked=1)
+            else:
+                checks[name] = SettingCheck(
+                    status="mismatch",
+                    reasons=(f"{name} settings differ from the attempt profile",),
+                    checked=1,
+                )
+
+        agents_check = self._check_agents(config_info, agents_data, expected_agents)
+        checks["agents"] = agents_check
+
+        skills_check = self._check_skills(agents_data, expected_skills, capture_payload)
+        checks["skills"] = skills_check
+
+        if "model" not in self.profile:
+            checks["model"] = SettingCheck(status="not_configured")
+        elif _model_matches(self.profile["model"], config_info.get("model")):
+            checks["model"] = SettingCheck(status="verified", checked=1)
+        else:
+            checks["model"] = SettingCheck(
+                status="mismatch",
+                reasons=("active model differs from the attempt profile",),
+                checked=1,
+            )
+
+        checks["providers"] = self._check_providers(config_info, models_text)
+        checks["exclusions"] = self._check_exclusions(config_info)
+
+        ordered_checks = {
+            name: checks[name]
+            for name in (
+                "fixed_settings",
+                "permissions",
+                "compaction",
+                "experimental",
+                "agents",
+                "skills",
+                "model",
+                "providers",
+                "exclusions",
+            )
+        }
+        all_reasons = tuple(reason for check in ordered_checks.values() for reason in check.reasons)
+        ok = all(check.ok for check in ordered_checks.values())
+        return ProfileCheck(
+            ok=ok,
+            status="verified" if ok else "mismatch",
+            reasons=all_reasons,
+            checks=ordered_checks,
+            source=source,
+        )
+
+    def _check_permissions(
+        self,
+        config_info: Mapping[str, Any],
+        agents_data: Sequence[object],
+        expected_agents: Mapping[str, Mapping[str, Any]],
+    ) -> SettingCheck:
+        expected_top = self.profile.get("permissions")
+        if not isinstance(expected_top, list):
+            return SettingCheck(status="not_configured")
+        reasons: list[str] = []
+        if config_info.get("permissions") != expected_top:
+            reasons.append("top-level permissions differ from the attempt profile")
+        deny_count = sum(1 for rule in expected_top if isinstance(rule, Mapping) and rule.get("effect") == "deny")
+        for expected_agent in expected_agents.values():
+            agent_rules = expected_agent.get("permissions")
+            if isinstance(agent_rules, list):
+                deny_count += sum(
+                    1 for rule in agent_rules if isinstance(rule, Mapping) and rule.get("effect") == "deny"
+                )
+        checked = 0
+        if not agents_data:
+            reasons.append("runtime returned no effective agents")
+        debug_agents: dict[str, Mapping[str, Any]] = {}
+        for item in agents_data:
+            if not isinstance(item, Mapping) or not isinstance(item.get("id"), str):
+                reasons.append("runtime returned a malformed agent entry")
+                continue
+            debug_agents[str(item["id"])] = item
+        for agent_id, item in sorted(debug_agents.items()):
+            checked += 1
+            actual_permissions = item.get("permissions")
+            if not isinstance(actual_permissions, list):
+                reasons.append(f"agent '{agent_id}' has no effective permissions list")
+                continue
+            after_top = _match_rule_subsequence(actual_permissions, expected_top)
+            if after_top is None:
+                reasons.append(f"agent '{agent_id}' effective permissions do not include the attempt profile rules")
+                continue
+            agent_spec = expected_agents.get(agent_id)
+            if agent_spec is None:
+                continue
+            agent_rules = agent_spec.get("permissions")
+            if isinstance(agent_rules, list) and agent_rules:
+                if _match_rule_subsequence(actual_permissions, agent_rules, after_top) is None:
+                    reasons.append(f"agent '{agent_id}' effective permissions do not include agent profile rules")
+        return SettingCheck(
+            status="mismatch" if reasons else "verified",
+            reasons=tuple(reasons),
+            checked=checked,
+            denied=deny_count,
+        )
+
+    def _check_agents(
+        self,
+        config_info: Mapping[str, Any],
+        agents_data: Sequence[object],
+        expected_agents: Mapping[str, Mapping[str, Any]],
+    ) -> SettingCheck:
+        configured = "default_agent" in self.profile or bool(expected_agents)
+        if not configured:
+            return SettingCheck(status="not_configured")
+        reasons: list[str] = []
+        debug_agents: dict[str, Mapping[str, Any]] = {}
+        for item in agents_data:
+            if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+                debug_agents[str(item["id"])] = item
+        checked = 0
+        for agent_id, expected in sorted(expected_agents.items()):
+            checked += 1
+            actual = debug_agents.get(agent_id)
+            if actual is None:
+                reasons.append(f"agent '{agent_id}' was not loaded")
+                continue
+            if isinstance(expected.get("description"), str) and actual.get("description") != expected["description"]:
+                reasons.append(f"agent '{agent_id}' description differs from the profile")
+            if isinstance(expected.get("mode"), str) and actual.get("mode") != expected["mode"]:
+                reasons.append(f"agent '{agent_id}' mode differs from the profile")
+            body = expected.get("system")
+            if isinstance(body, str) and body:
+                actual_system = actual.get("system")
+                if not isinstance(actual_system, str) or actual_system.strip() != body.strip():
+                    reasons.append(f"agent '{agent_id}' prompt was not loaded")
+        configured_agents = self.profile.get("agents")
+        if isinstance(configured_agents, Mapping) and configured_agents:
+            if config_info.get("agents") != configured_agents:
+                reasons.append("JSON agent settings differ from the attempt profile")
+        if "default_agent" in self.profile:
+            checked += 1
+            if config_info.get("default_agent") != self.profile["default_agent"]:
+                reasons.append("default agent setting differs from the attempt profile")
+        return SettingCheck(
+            status="mismatch" if reasons else "verified",
+            reasons=tuple(reasons),
+            checked=checked,
+        )
+
+    def _check_skills(
+        self,
+        agents_data: Sequence[object],
+        expected_skills: Mapping[str, str],
+        capture_payload: object | None,
+    ) -> SettingCheck:
+        if not expected_skills:
+            return SettingCheck(status="not_configured")
+        build_permissions: list[object] | None = None
+        for item in agents_data:
+            if isinstance(item, Mapping) and item.get("id") == "build":
+                permissions = item.get("permissions")
+                if isinstance(permissions, list):
+                    build_permissions = list(permissions)
+                break
+        if build_permissions is None:
+            return SettingCheck(
+                status="unverified",
+                reasons=("runtime did not report the build agent permissions",),
+                checked=len(expected_skills),
+            )
+        denied_skills = sorted(
+            skill_id for skill_id in expected_skills if _skill_effect(build_permissions, skill_id) == "deny"
+        )
+        reasons: list[str] = []
+        if capture_payload is None:
+            reasons.append("request capture is unavailable for skill verification")
+            found = False
+            available: set[str] = set()
+        else:
+            found, available = _capture_available_skills(capture_payload)
+            if not found:
+                reasons.append("runtime request did not advertise available skills")
+        denied_set = set(denied_skills)
+        for skill_id in sorted(expected_skills):
+            if skill_id in denied_set:
+                if skill_id in available:
+                    reasons.append(f"denied skill '{skill_id}' is still available")
+            elif skill_id not in available:
+                reasons.append(f"skill '{skill_id}' was not loaded")
+        return SettingCheck(
+            status="mismatch" if reasons else "verified",
+            reasons=tuple(reasons),
+            checked=len(expected_skills),
+            denied=len(denied_skills),
+        )
+
+    def _check_providers(self, config_info: Mapping[str, Any], models_text: str) -> SettingCheck:
+        expected_providers = self.profile.get("providers")
+        if not isinstance(expected_providers, Mapping) or not expected_providers:
+            return SettingCheck(status="not_configured")
+        reasons: list[str] = []
+        actual_providers = config_info.get("providers")
+        if not isinstance(actual_providers, Mapping):
+            reasons.append("runtime did not report configured providers")
+        else:
+            expected_ids = {str(key) for key in expected_providers}
+            actual_ids = {str(key) for key in actual_providers}
+            if actual_ids != expected_ids:
+                reasons.append("provider set differs from the attempt profile")
+            for provider_id, expected_provider in expected_providers.items():
+                actual_provider = actual_providers.get(provider_id)
+                if not _matches_redacted(expected_provider, actual_provider):
+                    reasons.append(
+                        "provider configuration differs from the attempt profile or secrets were not redacted"
+                    )
+            model_lines = {line.strip().split()[0] for line in models_text.splitlines() if line.strip()}
+            missing_model = False
+            for provider_id, provider_config in expected_providers.items():
+                if not isinstance(provider_config, Mapping):
+                    continue
+                models = provider_config.get("models")
+                if not isinstance(models, Mapping):
+                    continue
+                for alias, model_config in models.items():
+                    model_id = str(alias)
+                    if isinstance(model_config, Mapping) and isinstance(model_config.get("modelID"), str):
+                        model_id = model_config["modelID"]
+                    candidates = {f"{provider_id}/{model_id}", f"{provider_id}/{alias}"}
+                    if not candidates & model_lines:
+                        missing_model = True
+            if missing_model:
+                reasons.append("configured provider models are not listed by OpenCode")
+        return SettingCheck(
+            status="mismatch" if reasons else "verified",
+            reasons=tuple(reasons),
+            checked=len(expected_providers),
+        )
+
+    def _check_exclusions(self, config_info: Mapping[str, Any]) -> SettingCheck:
+        reasons: list[str] = []
+        forbidden = sorted(set(_find_forbidden_keys(config_info)))
+        if forbidden:
+            reasons.append("runtime config contains excluded settings: " + ", ".join(forbidden))
+        excluded_count = 0
+        if self.snapshot is not None:
+            excluded = self.snapshot.excluded
+            config_keys = excluded.get("config_keys")
+            if isinstance(config_keys, list):
+                excluded_count += len(config_keys)
+                for key in config_keys:
+                    if not isinstance(key, str) or key == "$schema":
+                        continue
+                    if key in config_info:
+                        reasons.append(f"excluded config key '{key}' is present in runtime config")
+            plugins = excluded.get("plugins")
+            if isinstance(plugins, list):
+                excluded_count += len(plugins)
+            mcp_servers = excluded.get("mcp_servers")
+            if isinstance(mcp_servers, list):
+                excluded_count += len(mcp_servers)
+        return SettingCheck(
+            status="mismatch" if reasons else "verified",
+            reasons=tuple(reasons),
+            excluded=excluded_count,
         )
 
 
@@ -762,6 +1461,27 @@ class Sandbox:
             return load_opencode_pin(self.container_dir)
         except OpencodePinError as exc:
             raise SandboxError(str(exc)) from exc
+
+    def snapshot_profile(
+        self,
+        destination: Path,
+        *,
+        host_home: Path | None = None,
+        opencode: str = "opencode",
+    ) -> ProfileSnapshot:
+        pin = self.pin()
+        host_version = host_opencode_version(opencode)
+        if host_version != pin.version:
+            raise SandboxError(
+                f"host OpenCode {host_version} does not match pinned version {pin.version}; "
+                "cannot confirm which OpenCode profile is being snapshotted"
+            )
+        return import_host_profile(
+            destination,
+            host_home=host_home,
+            base_profile=load_base_profile(self.container_dir),
+            opencode_version=host_version,
+        )
 
     def _build_args(self, pin: OpencodePin, container_sha: str) -> dict[str, str]:
         try:
@@ -943,6 +1663,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     snapshot.add_argument("--out", required=True, type=Path, help="new or empty snapshot directory outside Git")
     snapshot.add_argument("--home", type=Path, default=None, help="host home directory (defaults to $HOME)")
+    snapshot.add_argument("--opencode", default="opencode", help="host OpenCode executable")
     update_pin = subcommands.add_parser(
         "update-pin",
         aliases=["sync-pin"],
@@ -988,15 +1709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "check-pin":
             pin = load_opencode_pin(args.container_dir)
-            version_proc = subprocess.run(
-                [args.opencode, "--version"],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if version_proc.returncode != 0:
-                raise SandboxError(f"cannot run host opencode --version: {version_proc.stderr.strip()}")
-            host_version = parse_version_output(version_proc.stdout + version_proc.stderr)
+            host_version = host_opencode_version(args.opencode)
             if host_version != pin.version:
                 raise SandboxError(
                     f"host OpenCode {host_version} does not match pinned version {pin.version}; "
@@ -1006,11 +1719,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "snapshot":
             sandbox = Sandbox()
-            profile_snapshot = import_host_profile(
+            profile_snapshot = sandbox.snapshot_profile(
                 args.out,
                 host_home=args.home,
-                base_profile=load_base_profile(sandbox.container_dir),
-                opencode_version=sandbox.pin().version,
+                opencode=args.opencode,
             )
             print(
                 json.dumps(

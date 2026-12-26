@@ -1,6 +1,8 @@
+import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping
@@ -51,6 +53,142 @@ def _make_repo(root: Path, files: Mapping[str, str] | None = None) -> Path:
     return repo
 
 
+_FAKE_ENV_REF_RE = re.compile(r"^\{env:[A-Za-z_][A-Za-z0-9_]*\}$")
+_FAKE_SENSITIVE_KEY_RE = re.compile(r"(api[_-]?key|secret|token|password|authorization|headers?)", re.IGNORECASE)
+_FAKE_BUILTIN_AGENTS = ("build", "compaction", "explore", "general", "plan", "summary", "title")
+
+
+def _fake_redact(value: object) -> object:
+    if isinstance(value, Mapping):
+        result: dict[str, object] = {}
+        for key, child in value.items():
+            key_text = str(key)
+            if _FAKE_SENSITIVE_KEY_RE.search(key_text) and child not in (None, "", {}, []):
+                result[key_text] = "***"
+            elif isinstance(child, str) and _FAKE_ENV_REF_RE.match(child):
+                result[key_text] = "***"
+            else:
+                result[key_text] = _fake_redact(child)
+        return result
+    if isinstance(value, list):
+        return [_fake_redact(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def _fake_config_info(profile: Mapping[str, object]) -> dict[str, object]:
+    info: dict[str, object] = {}
+    for key, value in profile.items():
+        if key == "model" and isinstance(value, str) and "/" in value:
+            provider, model = value.split("/", 1)
+            info[key] = {"providerID": provider, "model": model}
+        elif key == "providers":
+            info[key] = _fake_redact(value)
+        else:
+            info[key] = copy.deepcopy(value)
+    return info
+
+
+def _fake_effective_permissions(profile: Mapping[str, object], agent_permissions: object) -> list[dict[str, object]]:
+    rules: list[dict[str, object]] = [{"action": "*", "resource": "*", "effect": "allow"}]
+    top = profile.get("permissions")
+    if isinstance(top, list):
+        rules.extend(copy.deepcopy(top))
+    if isinstance(agent_permissions, list):
+        rules.extend(copy.deepcopy(agent_permissions))
+    rules.extend(
+        [
+            {"action": "browser", "resource": "*", "effect": "deny"},
+            {"action": "skill", "resource": "browser", "effect": "deny"},
+        ]
+    )
+    return rules
+
+
+def _fake_debug_agents(config_dir: Path, profile: Mapping[str, object]) -> list[dict[str, object]]:
+    agents: list[dict[str, object]] = []
+    for agent_id in _FAKE_BUILTIN_AGENTS:
+        agents.append(
+            {
+                "id": agent_id,
+                "name": agent_id,
+                "mode": "primary",
+                "hidden": agent_id != "build",
+                "permissions": _fake_effective_permissions(profile, []),
+            }
+        )
+    configured = profile.get("agents")
+    if isinstance(configured, Mapping):
+        for raw_name, raw_agent in configured.items():
+            if not isinstance(raw_agent, Mapping):
+                continue
+            entry: dict[str, object] = {
+                "id": str(raw_name),
+                "name": str(raw_name),
+                "permissions": _fake_effective_permissions(profile, raw_agent.get("permissions")),
+            }
+            if isinstance(raw_agent.get("description"), str):
+                entry["description"] = raw_agent["description"]
+            if isinstance(raw_agent.get("mode"), str):
+                entry["mode"] = raw_agent["mode"]
+            agents.append(entry)
+    agents_dir = config_dir / "agents"
+    if agents_dir.is_dir():
+        for path in sorted(agents_dir.iterdir(), key=lambda item: item.name):
+            if path.name.startswith(".") or path.suffix != ".md" or not path.is_file():
+                continue
+            parsed = sandbox._parse_markdown_agent_file(path)
+            entry = {
+                "id": path.stem,
+                "name": path.stem,
+                "permissions": _fake_effective_permissions(profile, parsed.get("permissions")),
+            }
+            if isinstance(parsed.get("description"), str):
+                entry["description"] = parsed["description"]
+            if isinstance(parsed.get("mode"), str):
+                entry["mode"] = parsed["mode"]
+            if isinstance(parsed.get("system"), str) and parsed["system"]:
+                entry["system"] = parsed["system"]
+            agents.append(entry)
+    return agents
+
+
+def _fake_skill_entries(config_dir: Path) -> list[tuple[str, str, str]]:
+    entries: list[tuple[str, str, str]] = []
+    root = config_dir / "skills"
+    if not root.is_dir():
+        return entries
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") or entry.name == "node_modules":
+            continue
+        if entry.is_file() and entry.suffix == ".md":
+            metadata = sandbox._parse_skill_frontmatter(entry)
+            skill_id = metadata.get("name") or entry.stem
+            entries.append((skill_id, metadata.get("name", skill_id), metadata.get("description", "")))
+        elif entry.is_dir() and (entry / "SKILL.md").is_file():
+            metadata = sandbox._parse_skill_frontmatter(entry / "SKILL.md")
+            skill_id = metadata.get("name") or entry.name
+            entries.append((skill_id, metadata.get("name", skill_id), metadata.get("description", "")))
+    return entries
+
+
+def _fake_model_lines(profile: Mapping[str, object]) -> str:
+    lines: list[str] = []
+    providers = profile.get("providers")
+    if isinstance(providers, Mapping):
+        for provider_id, provider in providers.items():
+            if not isinstance(provider, Mapping):
+                continue
+            models = provider.get("models")
+            if not isinstance(models, Mapping):
+                continue
+            for alias, model in models.items():
+                model_id = alias
+                if isinstance(model, Mapping) and isinstance(model.get("modelID"), str):
+                    model_id = model["modelID"]
+                lines.append(f"{provider_id}/{model_id}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
 class FakeRuntime(sandbox_runtime.ContainerRuntime):
     def __init__(
         self,
@@ -63,6 +201,7 @@ class FakeRuntime(sandbox_runtime.ContainerRuntime):
         capture: object | None = None,
         write_capture: bool = True,
         probe_exit_code: int = 0,
+        profile_probe_exit_code: int = 0,
         session_id: str = "ses_fake001",
         inspect_image: bool = True,
     ) -> None:
@@ -74,6 +213,7 @@ class FakeRuntime(sandbox_runtime.ContainerRuntime):
         self.capture = capture
         self.write_capture = write_capture
         self.probe_exit_code = probe_exit_code
+        self.profile_probe_exit_code = profile_probe_exit_code
         self.session_id = session_id
         self.inspect_image = inspect_image
         self.build_calls: list[tuple[Path, str, dict[str, str]]] = []
@@ -115,12 +255,57 @@ class FakeRuntime(sandbox_runtime.ContainerRuntime):
                 (artifacts / "capture.json").write_text(json.dumps(payload), encoding="utf-8")
             stdout = json.dumps({"type": "step_start", "sessionID": self.session_id}) + "\n"
             return sandbox_runtime.ContainerResult(self.probe_exit_code, stdout, "", 0.02)
+        if spec.command[0] == sandbox.PROFILE_PROBE_COMMAND:
+            if self.profile_probe_exit_code != 0:
+                return sandbox_runtime.ContainerResult(self.profile_probe_exit_code, "", "", 0.01)
+            artifacts = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_ARTIFACTS)
+            home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
+            config_dir = home / ".config/opencode"
+            profile = json.loads((config_dir / "opencode.json").read_text(encoding="utf-8"))
+            (artifacts / "profile-config.json").write_text(
+                json.dumps(self._profile_config_info(profile)), encoding="utf-8"
+            )
+            (artifacts / "profile-agents.json").write_text(
+                json.dumps(self._profile_probe_agents(config_dir, profile)), encoding="utf-8"
+            )
+            (artifacts / "profile-models.txt").write_text(_fake_model_lines(profile), encoding="utf-8")
+            return sandbox_runtime.ContainerResult(0, "", "", 0.01)
         return sandbox_runtime.ContainerResult(0, "", "", 0.01)
+
+    def _profile_config_info(self, profile: Mapping[str, object]) -> dict[str, object]:
+        return _fake_config_info(profile)
+
+    def _profile_probe_agents(self, config_dir: Path, profile: Mapping[str, object]) -> list[dict[str, object]]:
+        return _fake_debug_agents(config_dir, profile)
 
     def _default_capture(self, spec: sandbox_runtime.RunSpec) -> dict[str, object]:
         home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
-        rules = (home / ".config/opencode/AGENTS.md").read_text(encoding="utf-8")
-        return _capture_with_system(f"Instructions from: {sandbox.GLOBAL_RULES_PATH}\n{rules}\n")
+        config_dir = home / ".config/opencode"
+        rules = (config_dir / "AGENTS.md").read_text(encoding="utf-8")
+        system = f"Instructions from: {sandbox.GLOBAL_RULES_PATH}\n{rules}\n"
+        profile = json.loads((config_dir / "opencode.json").read_text(encoding="utf-8"))
+        build_agent = next(item for item in _fake_debug_agents(config_dir, profile) if item.get("id") == "build")
+        permissions = build_agent.get("permissions")
+        available = [
+            (skill_id, name, description)
+            for skill_id, name, description in _fake_skill_entries(config_dir)
+            if not isinstance(permissions, list) or sandbox._skill_effect(permissions, skill_id) != "deny"
+        ]
+        if available:
+            lines = ["<available_skills>"]
+            for skill_id, name, description in available:
+                lines.extend(
+                    [
+                        "  <skill>",
+                        f"    <id>{skill_id}</id>",
+                        f"    <name>{name}</name>",
+                        f"    <description>{description}</description>",
+                        "  </skill>",
+                    ]
+                )
+            lines.append("</available_skills>")
+            system += "\n" + "\n".join(lines) + "\n"
+        return _capture_with_system(system)
 
 
 def _capture_with_system(system_text: str) -> dict[str, object]:
@@ -441,6 +626,9 @@ def test_run_rejects_actual_profile_or_rules_changed_after_verify_load(tmp_path:
 
     assert not recheck.ok
     assert recheck.reasons
+    assert not recheck.profile.ok
+    assert recheck.profile.status == "unverified"
+    assert recheck.profile.checks == {}
     assert not attempt.report().valid
     with pytest.raises(sandbox.InvalidMeasurement):
         attempt.run(["sh", "-c", "true"])
@@ -628,3 +816,252 @@ def test_docker_run_argv_keeps_secret_values_out_of_argv(tmp_path: Path) -> None
     assert "EVAL_HOST_SECRET" not in joined
     assert ".ssh" not in joined
     assert "docker.sock" not in joined
+
+
+def _fake_opencode_executable(path: Path, output: str, returncode: int = 0) -> Path:
+    path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{output}'\nexit {returncode}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _make_minimal_host_home(root: Path, *, rules_text: str = "# Host snapshot rules\n\n- HOST-SNAP-MARKER\n") -> Path:
+    home = root / "host-home"
+    config_dir = home / ".config/opencode"
+    config_dir.mkdir(parents=True)
+    config = {"model": "zai/synthetic", "permissions": []}
+    (config_dir / "opencode.json").write_text(json.dumps(config), encoding="utf-8")
+    (config_dir / "AGENTS.md").write_text(rules_text, encoding="utf-8")
+    return home
+
+
+def test_snapshot_cli_confirms_host_version_matches_pin(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    home = _make_minimal_host_home(tmp_path)
+    fake = _fake_opencode_executable(tmp_path / "opencode-ok", f"opencode v{sandbox.OPENCODE_VERSION}")
+    out = tmp_path / "snapshot"
+
+    code = sandbox.main(["snapshot", "--out", str(out), "--home", str(home), "--opencode", str(fake)])
+
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["opencode_version"] == sandbox.OPENCODE_VERSION
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["opencode_version"] == sandbox.OPENCODE_VERSION
+
+
+@pytest.mark.parametrize(
+    ("output", "returncode", "needle"),
+    [
+        ("opencode v9.9.9", 0, "does not match"),
+        ("garbage", 0, "cannot confirm"),
+        ("", 1, "cannot confirm"),
+    ],
+)
+def test_snapshot_cli_rejects_mismatched_or_unconfirmed_host_version(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    output: str,
+    returncode: int,
+    needle: str,
+) -> None:
+    home = _make_minimal_host_home(tmp_path)
+    fake = _fake_opencode_executable(tmp_path / "opencode-bad", output, returncode)
+    out = tmp_path / "snapshot"
+
+    code = sandbox.main(["snapshot", "--out", str(out), "--home", str(home), "--opencode", str(fake)])
+
+    assert code == 2
+    assert needle in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_snapshot_cli_rejects_missing_host_opencode(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    home = _make_minimal_host_home(tmp_path)
+    out = tmp_path / "snapshot"
+
+    code = sandbox.main(
+        ["snapshot", "--out", str(out), "--home", str(home), "--opencode", str(tmp_path / "missing-opencode")]
+    )
+
+    assert code == 2
+    assert "cannot confirm" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_snapshot_replay_does_not_need_host_opencode_or_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _make_minimal_host_home(tmp_path)
+    fake = _fake_opencode_executable(tmp_path / "opencode-ok", f"opencode v{sandbox.OPENCODE_VERSION}")
+    out = tmp_path / "snapshot"
+    assert sandbox.main(["snapshot", "--out", str(out), "--home", str(home), "--opencode", str(fake)]) == 0
+    template = _make_repo(tmp_path, {"README.md": "hello\n"})
+    rules = _rules("# Loaded rules B\n\n- LOADED-B-MARKER\n", version="B")
+
+    def fail_host(*args: object, **kwargs: object) -> object:
+        raise AssertionError("replay must not call the host opencode or subprocess")
+
+    monkeypatch.setattr(sandbox, "host_opencode_version", fail_host)
+    monkeypatch.setattr(subprocess, "run", fail_host)
+    attempt = sandbox.Sandbox(FakeRuntime()).prepare(
+        tmp_path / "attempt", rules=rules, repo_template=template, profile_snapshot=out
+    )
+
+    check = attempt.verify_load()
+
+    assert check.ok, check.reasons
+    assert check.profile is not None
+    assert check.profile.ok
+
+
+def test_report_distinguishes_snapshot_agents_hash_from_loaded_rules_b(tmp_path: Path) -> None:
+    host_rules = "# Host snapshot rules\n\n- HOST-SOURCE-MARKER\n"
+    home = _make_minimal_host_home(tmp_path, rules_text=host_rules)
+    fake = _fake_opencode_executable(tmp_path / "opencode-ok", f"opencode v{sandbox.OPENCODE_VERSION}")
+    out = tmp_path / "snapshot"
+    assert sandbox.main(["snapshot", "--out", str(out), "--home", str(home), "--opencode", str(fake)]) == 0
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    template = _make_repo(tmp_path)
+    rules_b = _rules("# Loaded rules B\n\n- LOADED-B-MARKER\n", version="B")
+    attempt = sandbox.Sandbox(FakeRuntime()).prepare(
+        tmp_path / "attempt", rules=rules_b, repo_template=template, profile_snapshot=out
+    )
+
+    check = attempt.verify_load()
+
+    assert check.ok, check.reasons
+    payload = attempt.report().to_dict()
+    snapshot_payload = payload["profile_snapshot"]
+    assert isinstance(snapshot_payload, dict)
+    assert payload["rules"] == {"version": "B", "sha256": rules_b.sha256}
+    assert "rules_sha256" not in snapshot_payload
+    assert snapshot_payload["source_agents_sha256"] == manifest["rules_sha256"]
+    assert snapshot_payload["source_agents_sha256"] != rules_b.sha256
+
+
+def test_profile_check_verifies_imported_snapshot_settings_without_stub(tmp_path: Path) -> None:
+    from tests.test_eval_profile_snapshot import make_host_home
+
+    host_home = make_host_home(tmp_path)
+    from instruction_evals.profile_snapshot import import_host_profile
+
+    profile_snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    template = _make_repo(tmp_path)
+    attempt = sandbox.Sandbox(FakeRuntime()).prepare(
+        tmp_path / "attempt",
+        rules=_rules("# Loaded rules B\n\n- LOADED-B-MARKER\n", version="B"),
+        repo_template=template,
+        profile_snapshot=profile_snapshot.root,
+    )
+
+    check = attempt.verify_load()
+
+    assert check.ok, check.reasons
+    assert check.profile is not None and check.profile.ok
+    payload = attempt.report().to_dict()
+    load_check = payload["load_check"]
+    assert isinstance(load_check, dict)
+    assert load_check["probe_model"] == sandbox.PROBE_MODEL
+    assert load_check["probe_provider"] == sandbox.PROBE_PROVIDER
+    assert load_check["uses_stub"] is True
+    profile_check = payload["profile_check"]
+    assert isinstance(profile_check, dict)
+    assert profile_check["ok"] is True
+    assert profile_check["status"] == "verified"
+    assert profile_check["scope"] == "attempt_profile"
+    assert profile_check["source"] == "snapshot"
+    assert profile_check["uses_stub"] is False
+    checks = profile_check["checks"]
+    assert isinstance(checks, dict)
+    for name in (
+        "fixed_settings",
+        "permissions",
+        "compaction",
+        "experimental",
+        "agents",
+        "skills",
+        "model",
+        "providers",
+        "exclusions",
+    ):
+        assert checks[name]["status"] == "verified", (name, checks[name])
+    report_json = json.dumps(payload, ensure_ascii=False)
+    for secret in ("raw-provider-token", "raw-header-value", "raw-model-token", "raw-mcp-token-value"):
+        assert secret not in report_json
+
+
+class _MutatedProfileRuntime(FakeRuntime):
+    profile_probe_mutation = "compaction"
+
+    def _profile_config_info(self, profile: Mapping[str, object]) -> dict[str, object]:
+        info = super()._profile_config_info(profile)
+        if self.profile_probe_mutation == "compaction" and "compaction" in info:
+            info["compaction"] = {"buffer": "0%", "background": True}
+        if self.profile_probe_mutation == "model" and "model" in info:
+            info["model"] = {"providerID": "other", "model": "different"}
+        return info
+
+
+def test_profile_check_rejects_effective_settings_mismatch(tmp_path: Path) -> None:
+    from tests.test_eval_profile_snapshot import make_host_home
+
+    host_home = make_host_home(tmp_path)
+    from instruction_evals.profile_snapshot import import_host_profile
+
+    profile_snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    template = _make_repo(tmp_path)
+    runtime = _MutatedProfileRuntime()
+    attempt = sandbox.Sandbox(runtime).prepare(
+        tmp_path / "attempt",
+        rules=_rules(),
+        repo_template=template,
+        profile_snapshot=profile_snapshot.root,
+    )
+
+    check = attempt.verify_load()
+
+    assert not check.ok
+    assert check.profile is not None
+    assert not check.profile.ok
+    assert check.profile.status == "mismatch"
+    assert any("compaction" in reason for reason in check.reasons)
+    report = attempt.report()
+    assert not report.valid
+    payload = report.to_dict()
+    profile_check = payload["profile_check"]
+    assert isinstance(profile_check, dict)
+    assert profile_check["checks"]["compaction"]["status"] == "mismatch"
+    assert profile_check["checks"]["permissions"]["status"] == "verified"
+    with pytest.raises(sandbox.InvalidMeasurement):
+        attempt.run(["sh", "-c", "true"])
+
+
+def test_profile_check_does_not_claim_verified_without_runtime_evidence(tmp_path: Path) -> None:
+    template = _make_repo(tmp_path)
+    runtime = FakeRuntime(profile_probe_exit_code=1)
+    attempt = sandbox.Sandbox(runtime).prepare(
+        tmp_path / "attempt", rules=_rules(), repo_template=template, profile_changes=sandbox._stub_profile_changes()
+    )
+
+    check = attempt.verify_load()
+
+    assert not check.ok
+    assert check.profile is not None
+    assert not check.profile.ok
+    assert check.profile.status == "unverified"
+    assert check.profile.checks == {}
+    payload = attempt.report().to_dict()
+    profile_check = payload["profile_check"]
+    assert isinstance(profile_check, dict)
+    assert profile_check["status"] == "unverified"
+    assert profile_check["uses_stub"] is False
+    assert any("profile probe" in reason for reason in check.reasons)

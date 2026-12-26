@@ -24,12 +24,16 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox build
 
 Симлинки агентов, корней и плоских скиллов разрешены только внутри исходных каталогов агентов/скиллов или в установленных путях `ai-settings/skills` и `ai-settings/agents`; ссылки за эти корни, симлинки корневых каталогов и вложенные симлинки отклоняются без выхода за пределы разрешённых каталогов. Содержимое агентов, скиллов (включая вспомогательные файлы), `AGENTS.md` и ключи/значения конфига проверяется на домашние и приватные пути, токены и секреты. Общие примеры инструкций (`~/.ssh/id_rsa`, `/home/user`, `/Users/example`, `*.key`, `sk-...`, `{env:...}`) не считаются утечкой. Секреты и приватные пути не копируются: конфиг и проблемные скиллы исключаются с записью в `differences` и `excluded` (`skills`, `private_keys`), а `AGENTS.md` и файлы агентов с такими данными отклоняют импорт, не изменяя правила молча. Значения приватных данных не попадают в текст ошибок.
 
+`snapshot` сверяет версию хостового OpenCode (`--opencode`, по умолчанию `opencode`) с пином 2.6.7 и падает до создания снимка, если версия не совпала или не подтверждена. Работа из готового снимка (`prepare`, `verify_load`, `report`, `run`) автономна: хостовый OpenCode и subprocess не вызываются.
+
+Проверка приватности — эвристики по шаблонам и литералам конфига: она ловит известные форматы токенов, домашние пути и секреты из конфига, но не гарантирует отсутствие произвольного секрета в свободном тексте.
+
 ```sh
 PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox snapshot \
   --out /private/var/folders/.../opencode-snapshot
 ```
 
-Снимок кладётся только в новый или пустой каталог вне Git-репозитория и вне `$HOME`; `--home` задаёт другой домашний каталог для тестов. Внутри снимка `manifest.json` с версией OpenCode, хэшами всех файлов, `profile_sha256`, `rules_sha256`, списками агентов и скиллов, различиями и исключениями, плюс `home/.config/opencode/`. `load_snapshot` до запуска проверяет не только digest манифеста, наличие и хэши файлов и версию OpenCode, но и все инварианты профиля независимо от digest: фиксированные `shell`/`update`/`share`, порядок и состав базовых `ask`/`deny`-правил, безопасность allow-правил и прав агентов, состав и пути файлов, соответствие списков агентов и скиллов файлам, приватность содержимого и конфига. `prepare(..., profile_snapshot=...)` и каждый `verify_load`/`report`/`run` повторно сверяют файлы попытки со снимком.
+Снимок кладётся только в новый или пустой каталог вне Git-репозитория и вне `$HOME`; `--home` задаёт другой домашний каталог для тестов. Внутри снимка `manifest.json` с версией OpenCode, хэшами всех файлов, `profile_sha256`, `rules_sha256` (хеш исходного `AGENTS.md` снимка), списками агентов и скиллов, различиями и исключениями, плюс `home/.config/opencode/`. `load_snapshot` до запуска проверяет не только digest манифеста, наличие и хэши файлов и версию OpenCode, но и все инварианты профиля независимо от digest: фиксированные `shell`/`update`/`share`, порядок и состав базовых `ask`/`deny`-правил, безопасность allow-правил и прав агентов, состав и пути файлов, соответствие списков агентов и скиллов файлам, приватность содержимого и конфига. `prepare(..., profile_snapshot=...)` и каждый `verify_load`/`report`/`run` повторно сверяют файлы попытки со снимком.
 
 Что переносится из конфига: `model`, `default_agent`, `agents`, `providers` (модели/провайдеры/роли), `compaction`, `experimental`, безопасные `permissions`. Что всегда исключается с записью в `differences` и `excluded`:
 
@@ -55,6 +59,7 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox snapshot \
 │   └── agents/, skills/           только при profile_snapshot из снимка хоста
 ├── artifacts/                     пустой каталог для попытки
 ├── probe-*/                       отдельная копия для проверки загрузки правил
+├── profile-probe-*/               отдельная копия для проверки конфигурации профиля
 └── report.json                    пишет команда example, в контейнер не монтируется
 ```
 
@@ -108,10 +113,34 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox example \
     ],
     "probe_exit_code": 0,
     "probe_session_id": "ses_...",
-    "capture_sha256": "..."
+    "capture_sha256": "...",
+    "probe_model": "eval-stub/stub",
+    "probe_provider": "eval-stub",
+    "uses_stub": true
+  },
+  "profile_check": {
+    "ok": true,
+    "status": "verified",
+    "scope": "attempt_profile",
+    "source": "snapshot",
+    "uses_stub": false,
+    "reasons": [],
+    "checks": {
+      "fixed_settings": {"status": "verified", "checked": 3},
+      "permissions": {"status": "verified", "checked": 2, "denied": 4},
+      "compaction": {"status": "verified", "checked": 1},
+      "experimental": {"status": "not_configured"},
+      "agents": {"status": "verified", "checked": 3},
+      "skills": {"status": "verified", "checked": 4, "denied": 1},
+      "model": {"status": "verified", "checked": 1},
+      "providers": {"status": "verified", "checked": 2},
+      "exclusions": {"status": "verified", "excluded": 2}
+    }
   },
   "example_task": {
     "prompt": "Reply with EVAL-STUB-OK. Do not call any tools.",
+    "stub": true,
+    "model": "eval-stub/stub",
     "returncode": 0,
     "session_id": "ses_...",
     "output": "EVAL-STUB-OK"
@@ -166,14 +195,19 @@ assert result.returncode == 0
 
 Вторая копия правил, отсутствие глобального источника или его правил, подмена `opencode.json`, `AGENTS.md` или файла снимка, пустой или нечитаемый capture, ненулевой код заглушки или таймаут делают `check.ok = false`, а `Attempt.run` — `InvalidMeasurement`. Фактические файлы профиля и правил сверяются заново при каждом `verify_load`, `report` и перед запуском, поэтому правка после успешной проверки не даёт ложной валидности. Проверка идёт в отдельных `probe-*` каталогах и не трогает `repo` и `home` измеряемой попытки, поэтому измеренный запуск начинается с чистой новой сессией.
 
+`verify_load` также запускает `profile_check` на фактической конфигурации попытки, без подмены модели заглушкой (`profile_check.uses_stub = false`). В отдельном контейнере OpenCode отдаёт действующий конфиг (`opencode debug config --standalone`), список агентов (`opencode debug agents --standalone`) и модели (`opencode models --standalone`); конфиг сверяется по фактическим значениям, агентом считается загруженным по `debug agents`, без запуска `run --agent`. Скиллы проверяются по списку `<available_skills>` в захвате запроса, без вызова скилла; у агента `build` учитывается `deny` на скилл. `compaction` и `experimental` сверяются как значения действующей конфигурации, а не как runtime-поведение.
+
+`profile_check` пишет `ok`, `status`, `scope`, `source` (`base` или `snapshot`), `uses_stub`, `reasons` и `checks`: `fixed_settings`, `permissions`, `compaction`, `experimental`, `agents`, `skills`, `model`, `providers`, `exclusions`. Статусы проверок: `verified`, `not_configured`, `mismatch`, а у `skills` ещё `unverified`, если runtime не отдал права агента `build`; сам `profile_check` получает `unverified`, если профильный probe упал или не дал вывода. В `checked`, `denied` и `excluded` попадают только ненулевые счётчики: `denied` — число deny-правил или запрещённых скиллов, `excluded` — число исключённых ключей, плагинов и MCP-серверов. `profile_check.ok` требует, чтобы все проверки были `verified` или `not_configured`; `load_check.ok` — отсутствие причин и `profile_check.ok`; `AttemptReport.valid` — `load_check.ok` и `profile_check.ok`, иначе `Attempt.run` бросает `InvalidMeasurement`. Проверка идёт в отдельных `probe-*` и `profile-probe-*` каталогах и не трогает `repo` и `home` измеряемой попытки, поэтому измеренный запуск начинается с чистой новой сессией.
+
 ## Что записывается в отчёт
 
 - образ: `ref`, `id` (sha256), `opencode_version`, `opencode_arch`, `archive_sha256`, `binary_sha256`, `dockerfile_sha256`, `container_sha256`;
 - правила: `version`, `sha256` (сам текст правил в отчёт не пишется);
 - `profile_sha256` канонического JSON профиля;
-- `profile_snapshot` (если попытка из снимка): `snapshot_digest`, `schema_version`, `opencode_version`, `rules_sha256`, `agents`, `skills`, `differences`, `excluded` (пути исключённых секций без значений, имена серверов и плагинов без путей хоста);
-- `load_check`: `ok`, `reasons`, `rules_occurrences`, `sources`, код заглушки, `probe_session_id`, `capture_sha256`;
-- `example_task` (только у команды `example`): `prompt`, `returncode`, `session_id` и текст ответа заглушки `output`.
+- `profile_snapshot` (если попытка из снимка): `snapshot_digest`, `schema_version`, `opencode_version`, `source_agents_sha256`, `agents`, `skills`, `differences`, `excluded` (пути исключённых секций без значений, имена серверов и плагинов без путей хоста); `source_agents_sha256` — хеш исходного `AGENTS.md` снимка, а `rules.sha256` — хеш загруженных правил выбранной версии; в `manifest.json` снимка по-прежнему лежит `rules_sha256`;
+- `load_check`: `ok`, `reasons`, `rules_occurrences`, `sources`, `probe_exit_code`, `probe_session_id`, `capture_sha256`, `probe_model`, `probe_provider`, `uses_stub`;
+- `profile_check`: `ok`, `status`, `scope`, `source`, `uses_stub`, `reasons` и `checks` с `status`, `reasons`, `checked`, `denied`, `excluded`;
+- `example_task` (только у команды `example`): `prompt`, `stub`, `model`, `returncode`, `session_id` и текст ответа заглушки `output`.
 
 Значения `extra_env`, переменные хоста, содержимое захвата запросов, содержимое конфига и auth, заголовки, токены, пути хоста и правила в отчёт не попадают. `capture.json` остаётся в `probe-*/artifacts` каталога попытки и в контейнер измеряемой попытки не монтируется.
 
@@ -185,4 +219,5 @@ assert result.returncode == 0
 - Локальные baseURL провайдеров хоста (`127.0.0.1`) внутри контейнера недоступны без отдельно настроенного безопасного проброса; для проверочного примера и smoke используется только локальная заглушка, а не платные API и живые интеграции.
 - Сценарий сам обязан не класть копию глобальных правил в тестовый репозиторий; при копии замер отклоняется.
 - Внутри контейнера у `node` есть сеть и обычные права пользователя; изоляция хоста держится на монтированиях и отсутствии проброса окружения и сокета, а не на seccomp.
-- `verify_load` подтверждает загрузку правил на заглушке модели; он не проверяет поведение модели и не заменяет измеренный запуск сценария. Задача команды `example` и smoke на снимке идут только на локальной заглушке и не тратят платные вызовы и не выдаются за реальные замеры.
+- `verify_load` подтверждает загрузку правил на заглушке модели и действующую конфигурацию профиля; он не проверяет поведение модели и не заменяет измеренный запуск сценария. `profile_check` проверяет только то, что сообщают `debug config`, `debug agents` и `models`: агенты не запускаются через `run --agent`, `compaction` и `experimental` — только значения конфигурации, скиллы — только наличие в `available_skills` без вызова. Задача команды `example` и smoke на снимке идут только на локальной заглушке и не тратят платные вызовы и не выдаются за реальные замеры.
+- Эвристики приватности не дают гарантии: секрет нестандартного формата в свободном тексте агента, скилла или правил может не совпасть с шаблонами и литералами конфига.
