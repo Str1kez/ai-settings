@@ -729,6 +729,7 @@ def _parse_session(stdout: str) -> ParsedSession:
     texts: list[str] = []
     usage_found = False
     total_cost = 0.0
+    cost_known = True
     tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
     for event in events:
         part = event.get("part")
@@ -745,6 +746,8 @@ def _parse_session(stdout: str) -> ParsedSession:
             raw_tokens = part.get("tokens")
             if isinstance(raw_tokens, dict):
                 usage_found = True
+                if not isinstance(cost, (int, float)) or isinstance(cost, bool):
+                    cost_known = False
                 for key in ("input", "output", "reasoning"):
                     value = raw_tokens.get(key)
                     if isinstance(value, int) and not isinstance(value, bool):
@@ -759,7 +762,7 @@ def _parse_session(stdout: str) -> ParsedSession:
                         tokens["cache_write"] += write
     usage: dict[str, object] | None = None
     if usage_found:
-        usage = {"cost": total_cost, "tokens": tokens}
+        usage = {"cost": total_cost if cost_known else None, "tokens": tokens}
     return ParsedSession(
         events=events,
         unparsed_stdout=unparsed,
@@ -774,18 +777,21 @@ def _combine_usage(parts: Sequence[Mapping[str, object]]) -> dict[str, object] |
     if not parts:
         return None
     total_cost = 0.0
+    cost_known = True
     tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
     for usage in parts:
         cost = usage.get("cost")
         if isinstance(cost, (int, float)) and not isinstance(cost, bool):
             total_cost += float(cost)
+        else:
+            cost_known = False
         raw_tokens = usage.get("tokens")
         if isinstance(raw_tokens, dict):
             for key in tokens:
                 value = raw_tokens.get(key)
                 if isinstance(value, int) and not isinstance(value, bool):
                     tokens[key] += value
-    return {"cost": total_cost, "tokens": tokens}
+    return {"cost": total_cost if cost_known else None, "tokens": tokens}
 
 
 def _phase_status(

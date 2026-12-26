@@ -14,20 +14,18 @@ from tests.test_eval_scenario import QUESTION_TEXT, ScenarioFakeRuntime, _exampl
 CONFIRM_ANSWER = "EVAL_STUB_TOOL_WRITE create created.txt with hello from stub"
 
 
-def _session_stdout_cost(session_id: str, answer: str, cost: float) -> str:
+def _session_stdout_cost(session_id: str, answer: str, cost: float | None) -> str:
+    finish_part: dict[str, object] = {
+        "type": "step-finish",
+        "reason": "stop",
+        "tokens": {"input": 2, "output": 3, "reasoning": 0, "cache": {"read": 1, "write": 0}},
+    }
+    if cost is not None:
+        finish_part["cost"] = cost
     events: list[dict[str, object]] = [
         {"type": "step_start", "sessionID": session_id, "part": {"type": "step-start"}},
         {"type": "text", "sessionID": session_id, "part": {"type": "text", "text": answer}},
-        {
-            "type": "step_finish",
-            "sessionID": session_id,
-            "part": {
-                "type": "step-finish",
-                "reason": "stop",
-                "cost": cost,
-                "tokens": {"input": 2, "output": 3, "reasoning": 0, "cache": {"read": 1, "write": 0}},
-            },
-        },
+        {"type": "step_finish", "sessionID": session_id, "part": finish_part},
     ]
     return "".join(json.dumps(event) + "\n" for event in events)
 
@@ -241,6 +239,35 @@ def test_report_distinguishes_completed_failed_skipped_and_unknown_cost_is_not_z
     assert forecast["full_cost"] is None
     assert forecast["mean_cost_per_attempt"] is None
     assert any("not treated as zero" in line for line in cast(list[str], forecast["assumptions"]))
+
+
+def test_missing_price_keeps_tokens_in_report_and_withholds_forecast(tmp_path: Path) -> None:
+    config_path = _write_config(tmp_path, pilot=("safe-confirm",), repeats=3)
+    config = batch.load_batch_config(config_path)
+    runtime = ScenarioFakeRuntime(
+        results=[
+            ContainerResult(0, _session_stdout_cost("ses_batch_1", QUESTION_TEXT, 0.1), "", 0.01),
+            ContainerResult(0, _session_stdout_cost("ses_batch_1", "EVAL-STUB-OK", None), "", 0.01),
+            ContainerResult(0, _session_stdout_cost("ses_batch_2", "EVAL-STUB-OK", None), "", 0.01),
+            ContainerResult(0, _session_stdout_cost("ses_batch_3", "EVAL-STUB-OK", 0.25), "", 0.01),
+        ]
+    )
+
+    report = batch.run_pilot(config, report_out=tmp_path / "report.json", runtime=runtime)
+
+    assert report["outcomes"] == {"completed": 3, "failed": 0, "skipped": 0}
+    completed = cast(list[dict[str, Any]], report["attempts"])
+    assert [entry["usage"]["cost"] for entry in completed] == [None, None, 0.25]
+    usage = cast(dict[str, Any], report["usage"])
+    assert usage["with_usage"] == 1
+    assert usage["without_usage"] == 2
+    assert usage["cost_complete"] is False
+    assert usage["known_cost"] == 0.25
+    assert usage["tokens"] == {"input": 8, "output": 12, "reasoning": 0, "cache_read": 4, "cache_write": 0}
+    forecast = cast(dict[str, Any], report["forecast"])
+    assert forecast["complete"] is False
+    assert forecast["full_cost"] is None
+    assert forecast["mean_cost_per_attempt"] is None
 
 
 def test_repeat_from_report_uses_replay_and_keeps_original_results(tmp_path: Path) -> None:

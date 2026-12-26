@@ -98,6 +98,19 @@ def _step_finish(session_id: str = "ses_events", reason: str = "stop") -> dict[s
     )
 
 
+def _unpriced_step_finish(session_id: str = "ses_events", reason: str = "stop") -> dict[str, object]:
+    return _event(
+        "step_finish",
+        session_id,
+        _part(
+            "step-finish",
+            session_id,
+            reason=reason,
+            tokens={"input": 2, "output": 3, "reasoning": 0, "cache": {"read": 1, "write": 0}},
+        ),
+    )
+
+
 def _error_event(session_id: str = "ses_events") -> dict[str, object]:
     return _event("error", session_id)
 
@@ -187,6 +200,37 @@ def test_missing_step_start_or_finish_is_not_success(tmp_path: Path, events: lis
     record = _run(tmp_path, runtime)
 
     assert record["status"] == "events_lost"
+
+
+@pytest.mark.parametrize(
+    ("events", "expected_tokens"),
+    [
+        (
+            [_step_start(), _text(), _unpriced_step_finish()],
+            {"input": 2, "output": 3, "reasoning": 0, "cache_read": 1, "cache_write": 0},
+        ),
+        (
+            [
+                _step_start(),
+                _event("tool_use", "ses_events", _part("tool", "ses_events")),
+                _step_finish(reason="tool-calls"),
+                _step_start(),
+                _text(),
+                _unpriced_step_finish(),
+            ],
+            {"input": 4, "output": 6, "reasoning": 0, "cache_read": 2, "cache_write": 0},
+        ),
+    ],
+)
+def test_missing_price_is_unknown_and_tokens_are_preserved(
+    tmp_path: Path, events: list[dict[str, object]], expected_tokens: dict[str, int]
+) -> None:
+    runtime = _EventsRuntime(ContainerResult(0, _stdout(events), "", 0.01))
+
+    record = _run(tmp_path, runtime)
+
+    assert record["status"] == "success"
+    assert record["session"]["usage"] == {"cost": None, "tokens": expected_tokens}
 
 
 def test_final_project_state_error_preserves_session_events_answer_and_usage(tmp_path: Path) -> None:

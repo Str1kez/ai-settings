@@ -331,15 +331,16 @@ def _usage_summary(
     for entry in attempted:
         usage = entry.get("usage")
         cost = usage.get("cost") if isinstance(usage, dict) else None
-        if isinstance(usage, dict) and isinstance(cost, (int, float)) and not isinstance(cost, bool):
-            known_cost += float(cost)
-            with_usage += 1
+        if isinstance(usage, dict):
             raw_tokens = usage.get("tokens")
             if isinstance(raw_tokens, dict):
                 for key in tokens:
                     value = raw_tokens.get(key)
                     if isinstance(value, int) and not isinstance(value, bool):
                         tokens[key] += value
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            known_cost += float(cost)
+            with_usage += 1
         else:
             unknown_usage.append(
                 {
