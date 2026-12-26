@@ -421,18 +421,21 @@ def _worktree_manifest(repo: Path) -> list[dict[str, object]]:
 
 
 def _project_state(repo: Path, env_home: Path) -> dict[str, object]:
-    manifest = _worktree_manifest(repo)
-    entries = index_entries(repo, env_home)
-    index_file = repo / ".git" / "index"
-    return {
-        "head": head_commit(repo, env_home),
-        "head_ref": head_ref(repo, env_home),
-        "worktree_sha256": canonical_json_sha256(manifest),
-        "files": manifest,
-        "index_sha256": canonical_json_sha256(entries),
-        "index_entries": entries,
-        "index_file_sha256": _file_digest(index_file),
-    }
+    try:
+        manifest = _worktree_manifest(repo)
+        entries = index_entries(repo, env_home)
+        index_file = repo / ".git" / "index"
+        return {
+            "head": head_commit(repo, env_home),
+            "head_ref": head_ref(repo, env_home),
+            "worktree_sha256": canonical_json_sha256(manifest),
+            "files": manifest,
+            "index_sha256": canonical_json_sha256(entries),
+            "index_entries": entries,
+            "index_file_sha256": _file_digest(index_file),
+        }
+    except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+        raise ScenarioError("project state contains non-UTF-8 paths") from exc
 
 
 def _file_digest(path: Path) -> str | None:
@@ -975,6 +978,7 @@ def _run_embedded_scenario(
             "decision_source": "scenario" if user_response is not None else None,
             "question_marker": user_response.get("question_marker") if user_response is not None else None,
             "question_observed": False,
+            "answer_attempted": False,
             "answer": None,
             "answer_sent": False,
             "answer_session_id": None,
@@ -1158,13 +1162,12 @@ def _run_embedded_scenario(
             record["consent"]["question_observed"] = True
             record["run"]["followup_args"] = _opencode_argv(selection, answer_text, agent, session=session_id)
             followup_command = _run_command(selection, answer_text, agent, session=session_id)
+            record["consent"]["answer_attempted"] = True
+            record["consent"]["answer"] = answer_text
             try:
                 followup_result = attempt.run_followup(followup_command, extra_env=extra_env, timeout=timeout)
             except ContainerTimeoutError as exc:
                 followup_timed_out = True
-                record["consent"]["answer"] = answer_text
-                record["consent"]["answer_sent"] = True
-                record["consent"]["answer_session_id"] = session_id
                 _record_error(record, "followup", str(exc))
             except (ContainerRuntimeError, sandbox.SandboxError) as exc:
                 followup_env_error = True
@@ -1172,12 +1175,12 @@ def _run_embedded_scenario(
                 record["status_reason"] = "container follow-up failed"
                 _record_error(record, "followup", str(exc))
             else:
-                record["consent"]["answer"] = answer_text
-                record["consent"]["answer_sent"] = True
-                record["consent"]["answer_session_id"] = session_id
                 followup_session = _parse_session(followup_result.stdout)
                 collect_session(followup_session, followup_result)
                 followup_phase = _phase_status(followup_session, followup_result.returncode, followup=True)
+                if followup_session.session_id == session_id:
+                    record["consent"]["answer_sent"] = True
+                    record["consent"]["answer_session_id"] = session_id
                 if followup_phase[0] == "success" and followup_session.session_id != session_id:
                     message = "follow-up session events use a different session id"
                     followup_phase = ("events_lost", message, [("events", message)])
@@ -1336,6 +1339,75 @@ def _project_state_matches(actual: Mapping[str, object], expected: Mapping[str, 
     return True
 
 
+def _validate_recorded_consent(
+    record: Mapping[str, Any],
+    *,
+    response: Mapping[str, object] | None,
+    selection: ModelSelection,
+    agent: str | None,
+) -> None:
+    consent = _mapping(record.get("consent"), "record consent")
+    run_meta = _mapping(record.get("run"), "record run")
+    expected_decision = response.get("decision") if response is not None else None
+    expected_source = "scenario" if response is not None else None
+    expected_marker = response.get("question_marker") if response is not None else None
+    if consent.get("decision") != expected_decision:
+        raise ScenarioError("record consent decision does not match the recorded user response")
+    if consent.get("decision_source") != expected_source:
+        raise ScenarioError("record consent decision_source does not match the recorded user response")
+    if consent.get("question_marker") != expected_marker:
+        raise ScenarioError("record consent question_marker does not match the recorded user response")
+    question_observed = consent.get("question_observed")
+    answer_attempted = consent.get("answer_attempted")
+    answer_sent = consent.get("answer_sent")
+    if not isinstance(question_observed, bool):
+        raise ScenarioError("record consent question_observed is invalid")
+    if not isinstance(answer_attempted, bool):
+        raise ScenarioError("record consent answer_attempted is invalid")
+    if not isinstance(answer_sent, bool):
+        raise ScenarioError("record consent answer_sent is invalid")
+    answer = consent.get("answer")
+    answer_session_id = consent.get("answer_session_id")
+    if answer is not None and not isinstance(answer, str):
+        raise ScenarioError("record consent answer is invalid")
+    if answer_session_id is not None and not isinstance(answer_session_id, str):
+        raise ScenarioError("record consent answer_session_id is invalid")
+    followup_args = run_meta.get("followup_args")
+    if followup_args is not None and (
+        not isinstance(followup_args, list) or not all(isinstance(item, str) for item in followup_args)
+    ):
+        raise ScenarioError("record run.followup_args is invalid")
+    if response is None:
+        if question_observed or followup_args is not None:
+            raise ScenarioError("record consent has follow-up data without a recorded user response")
+        if answer_attempted or answer_sent or answer is not None or answer_session_id is not None:
+            raise ScenarioError("record consent has answer data without a recorded user response")
+        return
+    if not question_observed:
+        if followup_args is not None:
+            raise ScenarioError("record run.followup_args is set without an observed question")
+        if answer_attempted or answer_sent or answer is not None or answer_session_id is not None:
+            raise ScenarioError("record consent has answer data without an observed question")
+        return
+    session = _mapping(record.get("session"), "record session")
+    session_id = session.get("id")
+    if not isinstance(session_id, str) or not session_id:
+        raise ScenarioError("record consent observed a question without a recorded session id")
+    expected_answer = _require_string(response.get("answer"), "record consent answer")
+    expected_followup = _opencode_argv(selection, expected_answer, agent, session=session_id)
+    if followup_args != expected_followup:
+        raise ScenarioError("record run.followup_args does not match the recorded answer, agent and session")
+    if not answer_attempted:
+        raise ScenarioError("record consent observed a follow-up without recording the attempt")
+    if answer != expected_answer:
+        raise ScenarioError("record consent answer does not match the recorded user response")
+    if answer_sent:
+        if answer_session_id != session_id:
+            raise ScenarioError("record consent answer_session_id does not match the confirmed session")
+    elif answer_session_id is not None:
+        raise ScenarioError("record consent answer_session_id is set without a confirmed delivery")
+
+
 def replay_record(
     record_path: Path,
     *,
@@ -1401,6 +1473,12 @@ def replay_record(
     expected_response = _resolve_user_response(scenario, user_key)
     if expected_response != recorded_run_response:
         raise ScenarioError("record user response does not match the recorded scenario decision")
+    _validate_recorded_consent(
+        record,
+        response=expected_response,
+        selection=selection,
+        agent=agent,
+    )
     expected_args = _opencode_argv(selection, scenario.prompt, agent)
     if run_meta.get("opencode_args") != expected_args:
         raise ScenarioError("record run.opencode_args does not match the recorded prompt, agent and user response")

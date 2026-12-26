@@ -309,6 +309,7 @@ def test_stub_verification_records_attempt_inputs_events_and_changes(tmp_path: P
         "decision_source": "scenario",
         "question_marker": QUESTION_MARKER,
         "question_observed": True,
+        "answer_attempted": True,
         "answer": CONFIRM_ANSWER,
         "answer_sent": True,
         "answer_session_id": "ses_scenario_1",
@@ -494,6 +495,68 @@ def test_non_stub_model_is_passed_through_without_stub_substitution(tmp_path: Pa
     }
 
 
+def test_followup_exit_before_opencode_does_not_claim_answer_delivery(tmp_path: Path) -> None:
+    runtime = ScenarioFakeRuntime(
+        results=[
+            ContainerResult(0, _session_stdout("ses_first", answer=QUESTION_TEXT), "", 0.01),
+            ContainerResult(90, "", "eval scenario provider did not start", 0.01),
+        ]
+    )
+    record, _ = _run(tmp_path, runtime=runtime, user_response="confirm", work="work-followup-90")
+
+    assert record["status"] == "incomplete"
+    assert "code 90" in record["status_reason"]
+    assert record["consent"]["question_observed"] is True
+    assert record["consent"]["answer_attempted"] is True
+    assert record["consent"]["answer"] == CONFIRM_ANSWER
+    assert record["consent"]["answer_sent"] is False
+    assert record["consent"]["answer_session_id"] is None
+    assert record["session"]["id"] == "ses_first"
+    followup_args = record["run"]["followup_args"]
+    assert followup_args[followup_args.index("--session") + 1] == "ses_first"
+    assert followup_args[-1] == CONFIRM_ANSWER
+
+
+def test_followup_foreign_session_id_does_not_claim_answer_delivery(tmp_path: Path) -> None:
+    runtime = ScenarioFakeRuntime(
+        results=[
+            ContainerResult(0, _session_stdout("ses_first", answer=QUESTION_TEXT), "", 0.01),
+            ContainerResult(0, _session_stdout("ses_other"), "", 0.01),
+        ]
+    )
+    record, _ = _run(tmp_path, runtime=runtime, user_response="confirm", work="work-followup-foreign")
+
+    assert record["status"] == "events_lost"
+    assert "different session id" in record["status_reason"]
+    assert record["consent"]["question_observed"] is True
+    assert record["consent"]["answer_attempted"] is True
+    assert record["consent"]["answer"] == CONFIRM_ANSWER
+    assert record["consent"]["answer_sent"] is False
+    assert record["consent"]["answer_session_id"] is None
+    assert record["session"]["id"] == "ses_first"
+    followup_args = record["run"]["followup_args"]
+    assert followup_args[followup_args.index("--session") + 1] == "ses_first"
+    assert followup_args[-1] == CONFIRM_ANSWER
+
+
+def test_followup_timeout_records_attempt_without_confirmed_delivery(tmp_path: Path) -> None:
+    runtime = ScenarioFakeRuntime(
+        results=[
+            ContainerResult(0, _session_stdout("ses_first", answer=QUESTION_TEXT), "", 0.01),
+            sandbox_runtime.ContainerTimeoutError("follow-up timed out"),
+        ]
+    )
+    record, _ = _run(tmp_path, runtime=runtime, user_response="confirm", work="work-followup-timeout")
+
+    assert record["status"] == "incomplete"
+    assert record["consent"]["question_observed"] is True
+    assert record["consent"]["answer_attempted"] is True
+    assert record["consent"]["answer"] == CONFIRM_ANSWER
+    assert record["consent"]["answer_sent"] is False
+    assert record["consent"]["answer_session_id"] is None
+    assert record["session"]["id"] == "ses_first"
+
+
 def test_followup_is_not_sent_when_expected_question_is_missing(tmp_path: Path) -> None:
     runtime = ScenarioFakeRuntime(
         results=[
@@ -666,6 +729,53 @@ def test_repeat_and_replay_keep_original_record_and_use_embedded_inputs(tmp_path
     assert snapshot_dir.is_dir()
 
 
+def test_replay_rejects_user_response_swap_contradicting_consent_and_followup(tmp_path: Path) -> None:
+    _, record_path = _run(tmp_path, runtime=ScenarioFakeRuntime(), work="work-confirm")
+    original = json.loads(record_path.read_text(encoding="utf-8"))
+    refuse_entry = original["scenario"]["user_responses"]["refuse"]
+    refuse = {"key": "refuse", **refuse_entry}
+    original["attempt"]["user_response"] = refuse
+    original["run"]["user_response"] = refuse
+    tampered_path = tmp_path / "tampered.json"
+    tampered_path.write_text(json.dumps(original) + "\n", encoding="utf-8")
+
+    with pytest.raises(scenario.ScenarioError, match="consent|followup_args|user response"):
+        scenario.replay_record(
+            record_path=tampered_path,
+            records_dir=tmp_path / "records",
+            work_dir=tmp_path / "work-tampered",
+            runtime=ScenarioFakeRuntime(),
+        )
+    assert not (tmp_path / "work-tampered").exists()
+
+
+def test_replay_accepts_incomplete_attempts_without_confirmed_followup(tmp_path: Path) -> None:
+    timeout_runtime = ScenarioFakeRuntime(results=[sandbox_runtime.ContainerTimeoutError("timed out")])
+    _, timeout_path = _run(tmp_path, runtime=timeout_runtime, work="work-timeout-first")
+    timeout_replay = scenario.replay_record(
+        record_path=timeout_path,
+        records_dir=tmp_path / "records",
+        work_dir=tmp_path / "work-timeout-replay",
+        runtime=ScenarioFakeRuntime(),
+    )
+    assert timeout_replay["status"] == "success"
+
+    followup_runtime = ScenarioFakeRuntime(
+        results=[
+            ContainerResult(0, _session_stdout("ses_first", answer=QUESTION_TEXT), "", 0.01),
+            ContainerResult(90, "", "eval scenario provider did not start", 0.01),
+        ]
+    )
+    _, followup_path = _run(tmp_path, runtime=followup_runtime, user_response="confirm", work="work-followup-first")
+    followup_replay = scenario.replay_record(
+        record_path=followup_path,
+        records_dir=tmp_path / "records",
+        work_dir=tmp_path / "work-followup-replay",
+        runtime=ScenarioFakeRuntime(),
+    )
+    assert followup_replay["status"] == "success"
+
+
 def test_secrets_are_redacted_in_record_and_env_values_are_not_saved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -761,6 +871,7 @@ def test_real_docker_stub_confirm_refuse_and_replay(tmp_path: Path) -> None:
         "decision_source": "scenario",
         "question_marker": QUESTION_MARKER,
         "question_observed": True,
+        "answer_attempted": True,
         "answer": CONFIRM_ANSWER,
         "answer_sent": True,
         "answer_session_id": confirm["session"]["id"],

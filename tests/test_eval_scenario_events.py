@@ -212,3 +212,47 @@ def test_final_project_state_error_preserves_session_events_answer_and_usage(tmp
     }
     assert record["project"]["final"] is None
     assert record["project"]["changes"] is None
+
+
+def test_invalid_utf8_index_entry_is_recorded_as_project_environment_error(tmp_path: Path) -> None:
+    events = [_step_start(), _text(), _step_finish()]
+    result = ContainerResult(0, _stdout(events), "", 0.01)
+
+    def add_invalid_index_entry(spec: RunSpec) -> None:
+        repo = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_REPO)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(repo.parent),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "LC_ALL": "C",
+        }
+        listed = subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "-s", "README.md"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        blob = listed.split()[1]
+        entry = b"100644 " + blob.encode("ascii") + b" 0\tbad-\xff.txt\0"
+        subprocess.run(
+            ["git", "-C", str(repo), "update-index", "-z", "--index-info"],
+            env=env,
+            input=entry,
+            capture_output=True,
+            check=True,
+        )
+
+    runtime = _EventsRuntime(result, on_run=add_invalid_index_entry)
+
+    record = _run(tmp_path, runtime)
+
+    assert record["status"] == "environment_error"
+    assert record["errors"][0]["stage"] == "project"
+    assert record["session"]["id"] == "ses_events"
+    assert record["session"]["events"] == events
+    assert record["session"]["answer"] == "EVAL-STUB-OK"
+    assert record["project"]["final"] is None
+    assert len(list((tmp_path / "records").glob("*.json"))) == 1
