@@ -27,6 +27,32 @@ def _decoded_embedded_files(embedded_tree: dict[str, Any]) -> dict[str, bytes]:
     return {entry["path"]: base64.b64decode(entry["content_b64"], validate=True) for entry in embedded_tree["files"]}
 
 
+def _add_worktree_file(record: dict[str, Any], path: str, content: bytes, *, mode: str = "644") -> None:
+    embedded = record["inputs"]["embedded"]["repo"]
+    embedded["files"].append(
+        {
+            "path": path,
+            "mode": mode,
+            "content_b64": base64.b64encode(content).decode("ascii"),
+        }
+    )
+    embedded["files"].sort(key=lambda entry: str(entry["path"]))
+    initial = record["project"]["initial"]
+    files = [entry for entry in initial["files"] if entry["path"] != path]
+    files.append(
+        {
+            "path": path,
+            "kind": "file",
+            "mode": mode,
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "size": len(content),
+        }
+    )
+    files.sort(key=lambda entry: str(entry["path"]))
+    initial["files"] = files
+    initial["worktree_sha256"] = canonical_json_sha256(files)
+
+
 def _run_paths(
     tmp_path: Path,
     scenario_path: Path,
@@ -454,3 +480,122 @@ def test_replay_rejects_unreachable_git_object_and_old_embedded_format_before_ex
             runtime=ScenarioFakeRuntime(),
         )
     assert not (tmp_path / "work-old-format").exists()
+
+
+def test_repo_branch_name_secret_is_rejected_before_record(tmp_path: Path) -> None:
+    scenario_path, rules_path, snapshot_dir = _example(tmp_path)
+    repo = tmp_path / "example/repo"
+    secret = "s3cr3tbranchvalue"
+    _git_extra(repo, "checkout", "-qb", f"feature-{secret}")
+    runtime = ScenarioFakeRuntime()
+
+    with pytest.raises(scenario.ScenarioError, match="private data") as excinfo:
+        scenario.run_scenario(
+            scenario.load_scenario(scenario_path),
+            rules=sandbox.RulesVersion.from_file(rules_path, version="A"),
+            profile_snapshot=snapshot_dir,
+            records_dir=tmp_path / "records",
+            work_dir=tmp_path / "work-branch-secret",
+            kind="verification",
+            model="eval-stub/stub",
+            user_response="confirm",
+            runtime=runtime,
+            extra_env={"EVAL_PROVIDER_KEY": secret},
+        )
+
+    assert secret not in str(excinfo.value)
+    assert not (tmp_path / "records").exists()
+    assert not (tmp_path / "work-branch-secret").exists()
+    assert not runtime.measured_specs
+
+
+def test_repo_with_github_directory_replays(tmp_path: Path) -> None:
+    scenario_path, rules_path, snapshot_dir = _example(tmp_path)
+    repo = tmp_path / "example/repo"
+    workflow = repo / ".github/workflows/ci.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("name: ci\n", encoding="utf-8")
+    record, record_path = _run_paths(
+        tmp_path, scenario_path, rules_path, snapshot_dir, ScenarioFakeRuntime(), work="work-github"
+    )
+
+    assert record["status"] == "success"
+    assert ".github" in record["inputs"]["embedded"]["repo"]["dirs"]
+    replay = scenario.replay_record(
+        record_path=record_path,
+        records_dir=tmp_path / "records",
+        work_dir=tmp_path / "work-github-replay",
+        runtime=ScenarioFakeRuntime(),
+    )
+    assert replay["status"] == "success"
+    restored = tmp_path / "work-github-replay/inputs/repo/.github/workflows/ci.yml"
+    assert restored.read_text(encoding="utf-8") == "name: ci\n"
+
+
+def test_replay_rejects_planted_worktree_file_before_extraction(tmp_path: Path) -> None:
+    _, record_path = _run(tmp_path, runtime=ScenarioFakeRuntime())
+    record = _read_json(record_path)
+    _add_worktree_file(record, ".env", b"SAFE=1\n")
+    tampered = tmp_path / "planted-env.json"
+    _write_json(tampered, record)
+
+    with pytest.raises(scenario.ScenarioError, match="secret-like file|repository"):
+        scenario.replay_record(
+            record_path=tampered,
+            records_dir=tmp_path / "records",
+            work_dir=tmp_path / "work-planted-env",
+            runtime=ScenarioFakeRuntime(),
+        )
+    assert not (tmp_path / "work-planted-env").exists()
+
+
+def test_replay_rejects_planted_private_content_before_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "planted-private-secret-value"
+    _, record_path = _run(
+        tmp_path,
+        runtime=ScenarioFakeRuntime(),
+        work="work-planted-origin",
+        extra_env={"EVAL_PROVIDER_KEY": secret},
+    )
+    monkeypatch.setenv("EVAL_PROVIDER_KEY", secret)
+    record = _read_json(record_path)
+    _add_worktree_file(record, "notes.txt", f"value {secret}\n".encode())
+    tampered = tmp_path / "planted-content.json"
+    _write_json(tampered, record)
+
+    with pytest.raises(scenario.ScenarioError, match="private data|repository"):
+        scenario.replay_record(
+            record_path=tampered,
+            records_dir=tmp_path / "records",
+            work_dir=tmp_path / "work-planted-content",
+            runtime=ScenarioFakeRuntime(),
+        )
+    assert not (tmp_path / "work-planted-content").exists()
+
+
+def test_replay_rejects_snapshot_manifest_digest_tampering_before_extraction(tmp_path: Path) -> None:
+    _, record_path = _run(tmp_path, runtime=ScenarioFakeRuntime())
+    record = _read_json(record_path)
+    files = record["inputs"]["embedded"]["profile_snapshot"]["files"]["files"]
+    manifest_entry = next(entry for entry in files if entry["path"] == "manifest.json")
+    profile_entry = next(entry for entry in files if entry["path"] == "home/.config/opencode/opencode.json")
+    manifest = json.loads(base64.b64decode(manifest_entry["content_b64"], validate=True).decode("utf-8"))
+    tampered_bytes = base64.b64decode(profile_entry["content_b64"], validate=True) + b"\n"
+    profile_entry["content_b64"] = base64.b64encode(tampered_bytes).decode("ascii")
+    manifest["files"]["opencode.json"] = hashlib.sha256(tampered_bytes).hexdigest()
+    manifest_entry["content_b64"] = base64.b64encode(
+        (json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    ).decode("ascii")
+    tampered = tmp_path / "tampered-snapshot-manifest.json"
+    _write_json(tampered, record)
+
+    with pytest.raises(scenario.ScenarioError, match="snapshot.*digest|manifest digest"):
+        scenario.replay_record(
+            record_path=tampered,
+            records_dir=tmp_path / "records",
+            work_dir=tmp_path / "work-tampered-snapshot-manifest",
+            runtime=ScenarioFakeRuntime(),
+        )
+    assert not (tmp_path / "work-tampered-snapshot-manifest").exists()
