@@ -9,8 +9,10 @@ from pathlib import Path
 import pytest
 
 from instruction_evals import sandbox
+from instruction_evals.profile_snapshot import import_host_profile
 from instruction_evals.sandbox_runtime import DockerRuntime
 from tests.helpers import REPO_ROOT
+from tests.test_eval_profile_snapshot import HOST_SECRETS, make_host_home
 
 RULES_TEXT = "# Global rules\n\n- EVAL-CONTAINER-MARKER: unique-c2d8\n"
 
@@ -95,10 +97,54 @@ def test_real_container_loads_selected_rules_once(tmp_path: Path, real_sandbox: 
     assert image["opencode_version"] == sandbox.OPENCODE_VERSION
     assert image["ref"] == sandbox.IMAGE_REF
     assert str(image["id"]).startswith("sha256:")
+    assert image["opencode_arch"] == sandbox.host_arch()
+    assert image["binary_sha256"] == sandbox.CONTAINER_PIN.asset(sandbox.host_arch()).binary_sha256
     rules_payload = payload["rules"]
     assert rules_payload == {"version": "A", "sha256": rules.sha256}
     assert RULES_TEXT.strip() not in json.dumps(payload)
     assert "plugins" not in (attempt.home_dir / ".config/opencode/opencode.json").read_text(encoding="utf-8")
+
+
+def test_real_container_runs_with_imported_profile_snapshot(tmp_path: Path, real_sandbox: sandbox.Sandbox) -> None:
+    host_home = make_host_home(tmp_path)
+    snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    template = _make_repo(tmp_path)
+    rules = sandbox.RulesVersion.from_text("B", "# Global rules\n\n- EVAL-CONTAINER-PROFILE-MARKER: unique-91c4\n")
+    attempt = real_sandbox.prepare(
+        tmp_path / "attempt",
+        rules=rules,
+        repo_template=template,
+        profile_changes=sandbox._stub_profile_changes(),
+        profile_snapshot=snapshot.root,
+    )
+
+    check = attempt.verify_load()
+    report = attempt.report()
+
+    assert check.ok, check.reasons
+    assert check.rules_occurrences == 1
+    assert check.sources == (sandbox.GLOBAL_RULES_PATH,)
+    config_dir = attempt.home_dir / ".config/opencode"
+    assert (config_dir / "agents/coder.md").is_file()
+    assert (config_dir / "skills/skill-one/SKILL.md").is_file()
+    assert (config_dir / "skills/skill-two/SKILL.md").is_file()
+    payload = report.to_dict()
+    snapshot_payload = payload["profile_snapshot"]
+    assert isinstance(snapshot_payload, dict)
+    assert snapshot_payload["snapshot_digest"] == snapshot.digest
+    assert snapshot_payload["agents"] == ["coder", "planner"]
+    assert snapshot_payload["skills"] == ["native-skill", "skill-one", "skill-two"]
+    report_json = json.dumps(payload, ensure_ascii=False)
+    for secret in HOST_SECRETS:
+        assert secret not in report_json
+    result = attempt.run((sandbox.EXAMPLE_TASK_COMMAND, sandbox.EXAMPLE_PROMPT))
+    assert result.returncode == 0, result.stderr
+    assert "EVAL-STUB-OK" in result.stdout
 
 
 def test_real_attempts_are_isolated_after_file_and_index_change(tmp_path: Path, real_sandbox: sandbox.Sandbox) -> None:

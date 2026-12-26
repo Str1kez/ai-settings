@@ -1,8 +1,17 @@
 FROM node:26-bookworm-slim
 
-# OpenCode V2 ships a standalone binary. The npm package `opencode-ai` is V1 and
-# would install a different CLI, so the version and both digests are pinned here.
-ARG OPENCODE_VERSION=2.2.4
+# OpenCode V2 ships a standalone binary. Version and verified Linux digests live
+# in opencode.lock.json; the sandbox passes them as build arguments so this file
+# never duplicates the pin. Use `python -m instruction_evals.sandbox build` or
+# `update-pin` instead of hardcoding a release here.
+ARG OPENCODE_VERSION
+ARG OPENCODE_ARCH
+ARG OPENCODE_ARCHIVE_SHA
+ARG OPENCODE_BINARY_SHA
+ARG OPENCODE_ARCHIVE_SHA_ARM64
+ARG OPENCODE_ARCHIVE_SHA_AMD64
+ARG OPENCODE_BINARY_SHA_ARM64
+ARG OPENCODE_BINARY_SHA_AMD64
 ARG TARGETARCH
 ARG EVAL_CONTAINER_SHA=unknown
 
@@ -11,18 +20,26 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \
-    case "${TARGETARCH:-arm64}" in \
+    [ -n "${OPENCODE_VERSION}" ] || { echo "OPENCODE_VERSION build arg is required; use instruction_evals.sandbox build" >&2; exit 1; }; \
+    [ -n "${OPENCODE_ARCH}" ] || { echo "OPENCODE_ARCH build arg is required" >&2; exit 1; }; \
+    [ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "${OPENCODE_ARCH}" ] || { echo "OPENCODE_ARCH ${OPENCODE_ARCH} does not match TARGETARCH ${TARGETARCH}" >&2; exit 1; }; \
+    case "${OPENCODE_ARCH}" in \
       arm64) asset="opencode-linux-arm64.tar.gz"; \
-             digest="81edcae078f36356cde3cf57d0cc6627896b18d1bddf47317cb025c56fcffd93" ;; \
+             archive_sha="${OPENCODE_ARCHIVE_SHA_ARM64}"; \
+             binary_sha="${OPENCODE_BINARY_SHA_ARM64}" ;; \
       amd64) asset="opencode-linux-x64-baseline.tar.gz"; \
-             digest="1b70ce4a88e27c3643c2bb61c757dfe173b4e3629926ce808d45f3774d87826e" ;; \
-      *) echo "unsupported TARGETARCH: ${TARGETARCH:-}" >&2; exit 1 ;; \
+             archive_sha="${OPENCODE_ARCHIVE_SHA_AMD64}"; \
+             binary_sha="${OPENCODE_BINARY_SHA_AMD64}" ;; \
+      *) echo "unsupported OPENCODE_ARCH: ${OPENCODE_ARCH}" >&2; exit 1 ;; \
     esac; \
+    [ -n "${archive_sha}" ] && [ -n "${binary_sha}" ] || { echo "missing pinned digest for ${OPENCODE_ARCH}" >&2; exit 1; }; \
+    [ "${archive_sha}" = "${OPENCODE_ARCHIVE_SHA}" ] && [ "${binary_sha}" = "${OPENCODE_BINARY_SHA}" ] || { echo "selected OpenCode pin does not match ${OPENCODE_ARCH}" >&2; exit 1; }; \
     url="https://opencode.ai/files/bin/${OPENCODE_VERSION}/${asset}"; \
     curl -fsSL "${url}" -o /tmp/opencode.tar.gz; \
-    echo "${digest}  /tmp/opencode.tar.gz" | sha256sum -c -; \
+    echo "${archive_sha}  /tmp/opencode.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/opencode.tar.gz -C /usr/local/bin; \
     chmod +x /usr/local/bin/opencode; \
+    echo "${binary_sha}  /usr/local/bin/opencode" | sha256sum -c -; \
     rm /tmp/opencode.tar.gz
 
 COPY entrypoint.sh /usr/local/bin/sandbox-entrypoint
@@ -35,6 +52,9 @@ ENV OPENCODE_DISABLE_AUTOUPDATE=1
 ENV HOME=/home/node
 
 LABEL org.ai-settings.opencode-version="${OPENCODE_VERSION}"
+LABEL org.ai-settings.opencode-arch="${OPENCODE_ARCH}"
+LABEL org.ai-settings.opencode-archive-sha256="${OPENCODE_ARCHIVE_SHA}"
+LABEL org.ai-settings.opencode-binary-sha256="${OPENCODE_BINARY_SHA}"
 LABEL org.ai-settings.container-sha256="${EVAL_CONTAINER_SHA}"
 
 WORKDIR /home/node/repo

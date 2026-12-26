@@ -57,6 +57,9 @@ class FakeRuntime(sandbox_runtime.ContainerRuntime):
         *,
         label_version: str = sandbox.OPENCODE_VERSION,
         binary_version: str = sandbox.OPENCODE_VERSION,
+        label_arch: str | None = None,
+        label_binary_sha: str | None = None,
+        label_archive_sha: str | None = None,
         capture: object | None = None,
         write_capture: bool = True,
         probe_exit_code: int = 0,
@@ -65,6 +68,9 @@ class FakeRuntime(sandbox_runtime.ContainerRuntime):
     ) -> None:
         self.label_version = label_version
         self.binary_version = binary_version
+        self.label_arch = label_arch
+        self.label_binary_sha = label_binary_sha
+        self.label_archive_sha = label_archive_sha
         self.capture = capture
         self.write_capture = write_capture
         self.probe_exit_code = probe_exit_code
@@ -81,11 +87,20 @@ class FakeRuntime(sandbox_runtime.ContainerRuntime):
         if not self.inspect_image:
             return None
         container_sha = sandbox.container_assets_sha256(sandbox.CONTAINER_DIR)
+        arch = sandbox.host_arch()
+        asset = sandbox.CONTAINER_PIN.asset(arch)
         return sandbox_runtime.ImageMetadata(
             image_id="sha256:" + "a" * 64,
             labels={
                 sandbox.CONTAINER_SHA_LABEL: container_sha,
                 sandbox.OPENCODE_VERSION_LABEL: self.label_version,
+                sandbox.OPENCODE_ARCH_LABEL: self.label_arch if self.label_arch is not None else arch,
+                sandbox.OPENCODE_ARCHIVE_SHA_LABEL: (
+                    self.label_archive_sha if self.label_archive_sha is not None else asset.sha256
+                ),
+                sandbox.OPENCODE_BINARY_SHA_LABEL: (
+                    self.label_binary_sha if self.label_binary_sha is not None else asset.binary_sha256
+                ),
             },
         )
 
@@ -182,12 +197,35 @@ def test_ensure_image_builds_missing_image_and_rejects_version_mismatch() -> Non
 
     assert info.opencode_version == sandbox.OPENCODE_VERSION
     assert len(runtime.build_calls) == 1
-    assert runtime.build_calls[0][2]["EVAL_CONTAINER_SHA"] == sandbox.container_assets_sha256(sandbox.CONTAINER_DIR)
+    build_args = runtime.build_calls[0][2]
+    arch = sandbox.host_arch()
+    asset = sandbox.CONTAINER_PIN.asset(arch)
+    assert build_args["EVAL_CONTAINER_SHA"] == sandbox.container_assets_sha256(sandbox.CONTAINER_DIR)
+    assert build_args["OPENCODE_VERSION"] == sandbox.OPENCODE_VERSION
+    assert build_args["OPENCODE_ARCH"] == arch
+    assert build_args["OPENCODE_ARCHIVE_SHA"] == asset.sha256
+    assert build_args["OPENCODE_BINARY_SHA"] == asset.binary_sha256
+    for pinned_arch in ("arm64", "amd64"):
+        pinned = sandbox.CONTAINER_PIN.asset(pinned_arch)
+        assert build_args[f"OPENCODE_ARCHIVE_SHA_{pinned_arch.upper()}"] == pinned.sha256
+        assert build_args[f"OPENCODE_BINARY_SHA_{pinned_arch.upper()}"] == pinned.binary_sha256
+    assert info.opencode_arch == arch
+    assert info.archive_sha256 == asset.sha256
+    assert info.binary_sha256 == asset.binary_sha256
     assert runtime.runs[0].command == ("opencode", "--version")
 
     bad = sandbox.Sandbox(FakeRuntime(label_version="9.9.9"))
     with pytest.raises(sandbox.SandboxError):
         bad.ensure_image()
+    other_arch = "amd64" if arch == "arm64" else "arm64"
+    for broken_runtime in (
+        FakeRuntime(label_arch=other_arch),
+        FakeRuntime(label_archive_sha="0" * 64),
+        FakeRuntime(label_binary_sha="1" * 64),
+        FakeRuntime(binary_version="9.9.9"),
+    ):
+        with pytest.raises(sandbox.SandboxError):
+            sandbox.Sandbox(broken_runtime).ensure_image()
 
 
 def test_prepare_gives_each_attempt_a_fresh_copy_of_file_and_index(tmp_path: Path) -> None:
@@ -293,6 +331,42 @@ def test_verify_load_rejects_duplicate_rules_from_test_project(tmp_path: Path) -
     assert check.rules_occurrences == 2
     assert any("appear 2 times" in reason for reason in check.reasons)
     assert check.sources == (sandbox.GLOBAL_RULES_PATH, "/home/node/repo/AGENTS.md")
+
+
+def test_verify_load_allows_session_metadata_request_without_rules(tmp_path: Path) -> None:
+    template = _make_repo(tmp_path)
+    capture = {
+        "requests": [
+            {
+                "body": {
+                    "messages": [
+                        {"role": "system", "content": "You name conversations."},
+                        {"role": "user", "content": "Title this conversation"},
+                    ]
+                }
+            },
+            {
+                "body": {
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": f"Instructions from: {sandbox.GLOBAL_RULES_PATH}\n{RULES_TEXT}\n",
+                        },
+                        {"role": "user", "content": "Reply with OK"},
+                    ]
+                }
+            },
+        ]
+    }
+    attempt = sandbox.Sandbox(FakeRuntime(capture=capture)).prepare(
+        tmp_path / "attempt", rules=_rules(), repo_template=template
+    )
+
+    check = attempt.verify_load()
+
+    assert check.ok
+    assert check.rules_occurrences == 1
+    assert check.sources == (sandbox.GLOBAL_RULES_PATH,)
 
 
 def test_verify_load_allows_distinct_project_instructions(tmp_path: Path) -> None:
@@ -532,7 +606,7 @@ def test_attempt_runs_only_once_with_verified_load(tmp_path: Path) -> None:
 
 def test_docker_run_argv_keeps_secret_values_out_of_argv(tmp_path: Path) -> None:
     spec = sandbox_runtime.RunSpec(
-        image_ref="instruction-evals-opencode:2.2.4",
+        image_ref=sandbox.IMAGE_REF,
         mounts=((tmp_path / "repo", "/home/node/repo"), (tmp_path / "home", "/home/node")),
         workdir="/home/node/repo",
         command=("opencode", "run", "hi"),

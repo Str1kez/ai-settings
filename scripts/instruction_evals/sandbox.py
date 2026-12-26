@@ -17,8 +17,10 @@ import copy
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
+import subprocess
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
@@ -26,6 +28,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from instruction_evals.opencode_pin import (
+    OpencodePin,
+    OpencodePinError,
+    fetch_opencode_pin,
+    load_opencode_pin,
+    parse_version_output,
+    save_opencode_pin,
+)
+from instruction_evals.profile_snapshot import (
+    ALLOWED_SECRET_ENV,
+    ProfileSnapshot,
+    ProfileSnapshotError,
+    canonical_json_sha256,
+    import_host_profile,
+    load_snapshot,
+)
 from instruction_evals.sandbox_runtime import (
     ContainerResult,
     ContainerRuntime,
@@ -35,9 +53,10 @@ from instruction_evals.sandbox_runtime import (
     RunSpec,
 )
 
-OPENCODE_VERSION = "2.2.4"
-IMAGE_REF = f"instruction-evals-opencode:{OPENCODE_VERSION}"
 CONTAINER_DIR = Path(__file__).resolve().parent / "container"
+CONTAINER_PIN = load_opencode_pin(CONTAINER_DIR)
+OPENCODE_VERSION = CONTAINER_PIN.version
+IMAGE_REF = f"instruction-evals-opencode:{OPENCODE_VERSION}"
 
 CONTAINER_HOME = "/home/node"
 CONTAINER_REPO = "/home/node/repo"
@@ -45,8 +64,12 @@ CONTAINER_ARTIFACTS = "/var/eval"
 GLOBAL_RULES_PATH = "/home/node/.config/opencode/AGENTS.md"
 
 OPENCODE_VERSION_LABEL = "org.ai-settings.opencode-version"
+OPENCODE_ARCH_LABEL = "org.ai-settings.opencode-arch"
+OPENCODE_ARCHIVE_SHA_LABEL = "org.ai-settings.opencode-archive-sha256"
+OPENCODE_BINARY_SHA_LABEL = "org.ai-settings.opencode-binary-sha256"
 CONTAINER_SHA_LABEL = "org.ai-settings.container-sha256"
 CONTAINER_SHA_BUILD_ARG = "EVAL_CONTAINER_SHA"
+OPENCODE_ARCHES = ("arm64", "amd64")
 
 BASE_ENV = {
     "HOME": CONTAINER_HOME,
@@ -59,10 +82,9 @@ PROBE_PROVIDER = "eval-stub"
 EXAMPLE_TASK_COMMAND = "eval-example-task"
 EXAMPLE_PROMPT = "Reply with EVAL-STUB-OK. Do not call any tools."
 
-ALLOWED_SECRET_ENV = frozenset({"OPENCODE_PROVIDER_KEY", "EVAL_PROVIDER_KEY"})
 SAFE_PROFILE_CHANGE_KEYS = frozenset({"model", "default_agent", "agents", "providers"})
 FIXED_PROFILE_KEYS = ("shell", "update", "share")
-RESTRICTED_PROFILE_KEYS = frozenset({"permissions", "permission", "policies", "plugins", "plugin"})
+RESTRICTED_PROFILE_KEYS = frozenset({"permissions", "permission", "policies", "plugins", "plugin", "mcp"})
 
 _ATTEMPT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _OPENCODE_VERSION_RE = re.compile(r"opencode\s+v?(\d+\.\d+\.\d+)")
@@ -115,6 +137,9 @@ class ImageInfo:
     ref: str
     image_id: str
     opencode_version: str
+    opencode_arch: str
+    archive_sha256: str
+    binary_sha256: str
     dockerfile_sha256: str
     container_sha256: str
 
@@ -123,6 +148,9 @@ class ImageInfo:
             "ref": self.ref,
             "id": self.image_id,
             "opencode_version": self.opencode_version,
+            "opencode_arch": self.opencode_arch,
+            "archive_sha256": self.archive_sha256,
+            "binary_sha256": self.binary_sha256,
             "dockerfile_sha256": self.dockerfile_sha256,
             "container_sha256": self.container_sha256,
         }
@@ -158,13 +186,14 @@ class AttemptReport:
     rules_sha256: str
     profile_sha256: str
     load_check: LoadCheck
+    snapshot: ProfileSnapshot | None = None
 
     @property
     def valid(self) -> bool:
         return self.load_check.ok
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "attempt_id": self.attempt_id,
             "valid": self.valid,
             "image": self.image.to_dict(),
@@ -172,6 +201,9 @@ class AttemptReport:
             "profile_sha256": self.profile_sha256,
             "load_check": self.load_check.to_dict(),
         }
+        if self.snapshot is not None:
+            payload["profile_snapshot"] = self.snapshot.to_report_dict()
+        return payload
 
 
 def _file_sha256(path: Path) -> str:
@@ -190,13 +222,14 @@ def container_assets_sha256(container_dir: Path = CONTAINER_DIR) -> str:
 
 
 def canonical_profile_sha256(profile: Mapping[str, Any]) -> str:
-    text = json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return canonical_json_sha256(profile)
 
 
 def _validate_profile(profile: Mapping[str, Any], origin: object) -> None:
     if "plugins" in profile:
         raise SandboxError(f"{origin}: plugins are not allowed in the autonomous sandbox profile")
+    if "mcp" in profile:
+        raise SandboxError(f"{origin}: MCP is not allowed in the autonomous sandbox profile")
 
 
 def _has_locked_restrictions(profile: Mapping[str, Any]) -> bool:
@@ -291,7 +324,7 @@ def _stub_provider() -> dict[str, object]:
             "stub": {
                 "modelID": "stub",
                 "capabilities": {"tools": False, "input": ["text"], "output": ["text"]},
-                "limit": {"context": 32768, "output": 4096},
+                "limit": {"context": 200000, "output": 4096},
             }
         },
     }
@@ -301,13 +334,13 @@ def _stub_profile_changes() -> dict[str, object]:
     return {"model": PROBE_MODEL, "providers": {PROBE_PROVIDER: _stub_provider()}}
 
 
-def _iter_message_texts(payload: object) -> list[str]:
+def _iter_request_texts(payload: object) -> list[str]:
     if not isinstance(payload, dict):
         return []
     requests = payload.get("requests")
     if not isinstance(requests, list):
         return []
-    texts: list[str] = []
+    request_texts: list[str] = []
     for request in requests:
         if not isinstance(request, dict):
             continue
@@ -317,6 +350,7 @@ def _iter_message_texts(payload: object) -> list[str]:
         messages = body.get("messages")
         if not isinstance(messages, list):
             continue
+        texts: list[str] = []
         for message in messages:
             if not isinstance(message, dict):
                 continue
@@ -331,27 +365,39 @@ def _iter_message_texts(payload: object) -> list[str]:
                         if isinstance(text, str):
                             parts.append(text)
                 texts.append("\n".join(parts))
-    return texts
+        if texts:
+            request_texts.append("\n".join(texts))
+    return request_texts
 
 
 def _analyze_capture(payload: object, rules: RulesVersion) -> tuple[int, tuple[str, ...], list[str]]:
     reasons: list[str] = []
-    texts = _iter_message_texts(payload)
-    if not texts:
+    request_texts = _iter_request_texts(payload)
+    if not request_texts:
         return 0, (), ["load probe capture contains no model messages"]
-    combined = "\n".join(texts)
     needle = rules.content.strip()
-    occurrences = combined.count(needle)
-    sources = tuple(match.strip() for match in _INSTRUCTIONS_SOURCE_RE.findall(combined))
+    occurrences = 0
+    sources: list[str] = []
+    for combined in request_texts:
+        request_occurrences = combined.count(needle)
+        request_sources = [match.strip() for match in _INSTRUCTIONS_SOURCE_RE.findall(combined)]
+        occurrences = max(occurrences, request_occurrences)
+        for source in request_sources:
+            if source not in sources:
+                sources.append(source)
+        if request_occurrences > 1:
+            reasons.append(f"selected rules appear {request_occurrences} times in the model request")
+        if request_occurrences == 0 and GLOBAL_RULES_PATH in request_sources:
+            reasons.append(f"global rules source {GLOBAL_RULES_PATH} was loaded without selected rules")
+        if request_occurrences > 0 and GLOBAL_RULES_PATH not in request_sources:
+            reasons.append(f"global rules source {GLOBAL_RULES_PATH} was not loaded with the selected rules")
+        if request_occurrences > 0 and request_sources.count(GLOBAL_RULES_PATH) > 1:
+            reasons.append(f"global rules source was loaded {request_sources.count(GLOBAL_RULES_PATH)} times")
     if occurrences == 0:
         reasons.append("selected rules were not loaded in the model request")
-    elif occurrences > 1:
-        reasons.append(f"selected rules appear {occurrences} times in the model request")
     if GLOBAL_RULES_PATH not in sources:
         reasons.append(f"global rules source {GLOBAL_RULES_PATH} was not loaded")
-    elif sources.count(GLOBAL_RULES_PATH) > 1:
-        reasons.append(f"global rules source was loaded {sources.count(GLOBAL_RULES_PATH)} times")
-    return occurrences, sources, reasons
+    return occurrences, tuple(sources), reasons
 
 
 def find_rules_copies(repo_dir: Path, rules: RulesVersion) -> tuple[str, ...]:
@@ -441,6 +487,7 @@ class Attempt:
         rules: RulesVersion,
         profile: Mapping[str, Any],
         image: ImageInfo,
+        snapshot: ProfileSnapshot | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.attempt_id = attempt_id
@@ -451,6 +498,7 @@ class Attempt:
         self.rules = rules
         self.profile = dict(profile)
         self.image = image
+        self.snapshot = snapshot
         self._load_check: LoadCheck | None = None
         self._ran = False
 
@@ -483,6 +531,7 @@ class Attempt:
             rules_sha256=self.rules.sha256,
             profile_sha256=canonical_profile_sha256(self.profile),
             load_check=check,
+            snapshot=self.snapshot,
         )
 
     def run(
@@ -519,13 +568,57 @@ class Attempt:
         self._ran = True
         return self.sandbox.runtime.run(spec)
 
+    def _snapshot_state_reasons(self, config_dir: Path) -> list[str]:
+        reasons: list[str] = []
+        assert self.snapshot is not None
+        expected = dict(self.snapshot.files)
+        actual_files: set[str] = set()
+        actual_dirs: set[str] = set()
+        if config_dir.is_dir():
+            for path in sorted(config_dir.rglob("*")):
+                rel = path.relative_to(config_dir).as_posix()
+                if path.is_symlink():
+                    reasons.append(f"unexpected symlink in global config: {rel}")
+                elif path.is_file():
+                    actual_files.add(rel)
+                elif path.is_dir():
+                    actual_dirs.add(rel)
+                else:
+                    reasons.append(f"unexpected entry in global config: {rel}")
+        if actual_files != set(expected):
+            diff = sorted(actual_files.symmetric_difference(expected))
+            reasons.append(f"global config files do not match profile snapshot: {diff}")
+        allowed_dirs: set[str] = set()
+        for rel in expected:
+            parents = list(Path(*rel.split("/")).parents)
+            allowed_dirs.update(parent.as_posix() for parent in parents if parent.as_posix() != ".")
+        unexpected_dirs = sorted(actual_dirs - allowed_dirs)
+        if unexpected_dirs:
+            reasons.append(f"unexpected directories in global config: {unexpected_dirs}")
+        for rel, expected_sha in sorted(expected.items()):
+            if rel in {"opencode.json", "AGENTS.md"}:
+                continue
+            if rel not in actual_files:
+                continue
+            try:
+                actual_sha = _file_sha256(config_dir / Path(*rel.split("/")))
+            except OSError as exc:
+                reasons.append(f"profile snapshot file cannot be read: {rel}: {exc}")
+                continue
+            if actual_sha != expected_sha:
+                reasons.append(f"profile snapshot file changed: {rel}")
+        return reasons
+
     def _state_reasons(self) -> list[str]:
         reasons: list[str] = []
         config_dir = self.home_dir / ".config/opencode"
-        expected_files = {"opencode.json", "AGENTS.md"}
-        actual_files = {path.name for path in config_dir.iterdir()} if config_dir.is_dir() else set()
-        if actual_files != expected_files:
-            reasons.append(f"unexpected global config files: {sorted(actual_files)}")
+        if self.snapshot is None:
+            expected_files = {"opencode.json", "AGENTS.md"}
+            actual_files = {path.name for path in config_dir.iterdir()} if config_dir.is_dir() else set()
+            if actual_files != expected_files:
+                reasons.append(f"unexpected global config files: {sorted(actual_files)}")
+        else:
+            reasons.extend(self._snapshot_state_reasons(config_dir))
         rules_bytes = self.rules.content.encode("utf-8")
         rules_file = config_dir / "AGENTS.md"
         if not rules_file.is_file():
@@ -564,9 +657,10 @@ class Attempt:
         probe_config.mkdir(parents=True)
         probe_artifacts.mkdir(parents=True)
         shutil.copytree(self.repo_dir, probe_repo, symlinks=True)
+        shutil.copytree(self.home_dir / ".config/opencode", probe_config, dirs_exist_ok=True)
         probe_profile = merge_profile(self.profile, _stub_profile_changes())
         (probe_config / "opencode.json").write_text(
-            json.dumps(probe_profile, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(probe_profile, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
         (probe_config / "AGENTS.md").write_bytes(self.rules.content.encode("utf-8"))
@@ -625,6 +719,31 @@ class Attempt:
         )
 
 
+def host_arch() -> str:
+    machine = platform.machine().lower()
+    if machine in {"arm64", "aarch64"}:
+        return "arm64"
+    if machine in {"x86_64", "amd64"}:
+        return "amd64"
+    raise SandboxError(f"unsupported host architecture: {machine}")
+
+
+def opencode_build_args(pin: OpencodePin, container_sha: str, arch: str) -> dict[str, str]:
+    asset = pin.asset(arch)
+    args = {
+        CONTAINER_SHA_BUILD_ARG: container_sha,
+        "OPENCODE_VERSION": pin.version,
+        "OPENCODE_ARCH": arch,
+        "OPENCODE_ARCHIVE_SHA": asset.sha256,
+        "OPENCODE_BINARY_SHA": asset.binary_sha256,
+    }
+    for name in OPENCODE_ARCHES:
+        pinned = pin.asset(name)
+        args[f"OPENCODE_ARCHIVE_SHA_{name.upper()}"] = pinned.sha256
+        args[f"OPENCODE_BINARY_SHA_{name.upper()}"] = pinned.binary_sha256
+    return args
+
+
 class Sandbox:
     def __init__(
         self,
@@ -638,12 +757,25 @@ class Sandbox:
         self.image_ref = image_ref
         self._image: ImageInfo | None = None
 
+    def pin(self) -> OpencodePin:
+        try:
+            return load_opencode_pin(self.container_dir)
+        except OpencodePinError as exc:
+            raise SandboxError(str(exc)) from exc
+
+    def _build_args(self, pin: OpencodePin, container_sha: str) -> dict[str, str]:
+        try:
+            return opencode_build_args(pin, container_sha, host_arch())
+        except OpencodePinError as exc:
+            raise SandboxError(str(exc)) from exc
+
     def build_image(self) -> ImageInfo:
+        pin = self.pin()
         container_sha = container_assets_sha256(self.container_dir)
         self.runtime.build_image(
             self.container_dir,
             self.image_ref,
-            {CONTAINER_SHA_BUILD_ARG: container_sha},
+            self._build_args(pin, container_sha),
         )
         self._image = None
         return self.ensure_image()
@@ -651,6 +783,9 @@ class Sandbox:
     def ensure_image(self) -> ImageInfo:
         if self._image is not None:
             return self._image
+        pin = self.pin()
+        arch = host_arch()
+        asset = pin.asset(arch)
         container_sha = container_assets_sha256(self.container_dir)
         dockerfile_sha = _file_sha256(self.container_dir / "Dockerfile")
         metadata = self.runtime.image_inspect(self.image_ref)
@@ -660,11 +795,21 @@ class Sandbox:
             self.runtime.build_image(
                 self.container_dir,
                 self.image_ref,
-                {CONTAINER_SHA_BUILD_ARG: container_sha},
+                self._build_args(pin, container_sha),
             )
             metadata = self.runtime.image_inspect(self.image_ref)
             if metadata is None:
                 raise SandboxError(f"image {self.image_ref} is missing after build")
+        expected_labels = {
+            OPENCODE_VERSION_LABEL: pin.version,
+            OPENCODE_ARCH_LABEL: arch,
+            OPENCODE_ARCHIVE_SHA_LABEL: asset.sha256,
+            OPENCODE_BINARY_SHA_LABEL: asset.binary_sha256,
+        }
+        for label, expected in expected_labels.items():
+            actual = metadata.labels.get(label)
+            if actual != expected:
+                raise SandboxError(f"image {self.image_ref}: {label} mismatch: expected {expected!r}, got {actual!r}")
         version_result = self.runtime.run(
             RunSpec(
                 image_ref=self.image_ref,
@@ -679,17 +824,22 @@ class Sandbox:
         )
         if version_result.returncode != 0:
             raise SandboxError(f"opencode --version failed in {self.image_ref}: {version_result.stderr.strip()}")
-        binary_version = _parse_opencode_version(version_result.stdout + version_result.stderr)
-        label_version = metadata.labels.get(OPENCODE_VERSION_LABEL)
-        if label_version != OPENCODE_VERSION or binary_version != label_version:
+        try:
+            binary_version = parse_version_output(version_result.stdout + version_result.stderr)
+        except OpencodePinError as exc:
+            raise SandboxError(str(exc)) from exc
+        if binary_version != pin.version:
             raise SandboxError(
-                f"image {self.image_ref}: expected OpenCode {OPENCODE_VERSION}, "
-                f"label {label_version!r}, binary {binary_version!r}"
+                f"image {self.image_ref}: OpenCode binary version {binary_version!r} "
+                f"does not match pinned version {pin.version!r}"
             )
         self._image = ImageInfo(
             ref=self.image_ref,
             image_id=metadata.image_id,
             opencode_version=binary_version,
+            opencode_arch=arch,
+            archive_sha256=asset.sha256,
+            binary_sha256=asset.binary_sha256,
             dockerfile_sha256=dockerfile_sha,
             container_sha256=container_sha,
         )
@@ -703,6 +853,7 @@ class Sandbox:
         repo_template: Path,
         attempt_id: str | None = None,
         profile_changes: Mapping[str, Any] | None = None,
+        profile_snapshot: Path | None = None,
     ) -> Attempt:
         root = Path(work_root)
         if root.exists():
@@ -728,7 +879,16 @@ class Sandbox:
         effective_id = attempt_id or uuid.uuid4().hex[:12]
         if not _ATTEMPT_ID_RE.match(effective_id):
             raise SandboxError(f"invalid attempt id: {effective_id!r}")
-        profile = merge_profile(load_base_profile(self.container_dir), profile_changes)
+        snapshot: ProfileSnapshot | None = None
+        if profile_snapshot is None:
+            base_profile = load_base_profile(self.container_dir)
+        else:
+            try:
+                snapshot = load_snapshot(Path(profile_snapshot), expected_opencode_version=self.pin().version)
+            except (ProfileSnapshotError, OpencodePinError) as exc:
+                raise SandboxError(str(exc)) from exc
+            base_profile = snapshot.profile
+        profile = merge_profile(base_profile, profile_changes)
         image = self.ensure_image()
         if not root.exists():
             root.mkdir(parents=True)
@@ -741,8 +901,17 @@ class Sandbox:
             raise SandboxError(f"cannot copy repo template {template}: {exc}") from exc
         config_dir = home_dir / ".config/opencode"
         config_dir.mkdir(parents=True)
+        if snapshot is not None:
+            for rel, expected_sha in sorted(snapshot.files.items()):
+                if rel in {"opencode.json", "AGENTS.md"}:
+                    continue
+                destination = config_dir / Path(*rel.split("/"))
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(snapshot.config_dir / Path(*rel.split("/")), destination)
+                if _file_sha256(destination) != expected_sha:
+                    raise SandboxError(f"profile snapshot file changed while copying: {rel}")
         (config_dir / "opencode.json").write_text(
-            json.dumps(profile, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(profile, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
         (config_dir / "AGENTS.md").write_bytes(rules.content.encode("utf-8"))
@@ -757,6 +926,7 @@ class Sandbox:
             rules=rules,
             profile=profile,
             image=image,
+            snapshot=snapshot,
         )
 
 
@@ -767,6 +937,25 @@ def _parser() -> argparse.ArgumentParser:
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("build", help="build the pinned sandbox image")
+    snapshot = subcommands.add_parser(
+        "snapshot",
+        help="import a safe reproducible snapshot of the host OpenCode profile into a private directory",
+    )
+    snapshot.add_argument("--out", required=True, type=Path, help="new or empty snapshot directory outside Git")
+    snapshot.add_argument("--home", type=Path, default=None, help="host home directory (defaults to $HOME)")
+    update_pin = subcommands.add_parser(
+        "update-pin",
+        aliases=["sync-pin"],
+        help="download the pinned OpenCode release assets and update opencode.lock.json",
+    )
+    update_pin.add_argument("--version", required=True, help="OpenCode release version, e.g. 2.6.7")
+    update_pin.add_argument("--container-dir", type=Path, default=CONTAINER_DIR)
+    check_pin = subcommands.add_parser(
+        "check-pin",
+        help="compare the pinned OpenCode version with the host opencode --version",
+    )
+    check_pin.add_argument("--container-dir", type=Path, default=CONTAINER_DIR)
+    check_pin.add_argument("--opencode", default="opencode", help="host OpenCode executable")
     example = subcommands.add_parser(
         "example",
         help="prepare one disposable attempt, verify loaded rules, run one stub-model task and write report.json",
@@ -776,6 +965,12 @@ def _parser() -> argparse.ArgumentParser:
     example.add_argument("--work-dir", required=True, type=Path, help="new or empty attempt directory")
     example.add_argument("--version", default="example", help="rules version name in the report")
     example.add_argument("--prompt", default=EXAMPLE_PROMPT, help="task prompt for the local stub model")
+    example.add_argument(
+        "--profile-snapshot",
+        type=Path,
+        default=None,
+        help="verified profile snapshot directory created by the snapshot command",
+    )
     return parser
 
 
@@ -786,12 +981,57 @@ def main(argv: Sequence[str] | None = None) -> int:
             info = Sandbox().build_image()
             print(json.dumps(info.to_dict(), indent=2, ensure_ascii=False))
             return 0
+        if args.command in {"update-pin", "sync-pin"}:
+            pin = fetch_opencode_pin(args.version)
+            path = save_opencode_pin(args.container_dir, pin)
+            print(json.dumps({"path": str(path), **pin.to_dict()}, indent=2, sort_keys=True))
+            return 0
+        if args.command == "check-pin":
+            pin = load_opencode_pin(args.container_dir)
+            version_proc = subprocess.run(
+                [args.opencode, "--version"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if version_proc.returncode != 0:
+                raise SandboxError(f"cannot run host opencode --version: {version_proc.stderr.strip()}")
+            host_version = parse_version_output(version_proc.stdout + version_proc.stderr)
+            if host_version != pin.version:
+                raise SandboxError(
+                    f"host OpenCode {host_version} does not match pinned version {pin.version}; "
+                    "update the pin with update-pin and verify the image"
+                )
+            print(json.dumps({"version": pin.version, "host_version": host_version}, sort_keys=True))
+            return 0
+        if args.command == "snapshot":
+            sandbox = Sandbox()
+            profile_snapshot = import_host_profile(
+                args.out,
+                host_home=args.home,
+                base_profile=load_base_profile(sandbox.container_dir),
+                opencode_version=sandbox.pin().version,
+            )
+            print(
+                json.dumps(
+                    {
+                        "snapshot_dir": str(profile_snapshot.root),
+                        **profile_snapshot.to_report_dict(),
+                        "files": len(profile_snapshot.files),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
         rules = RulesVersion.from_file(args.rules, version=args.version)
         attempt = Sandbox().prepare(
             args.work_dir,
             rules=rules,
             repo_template=args.repo,
             profile_changes=_stub_profile_changes(),
+            profile_snapshot=args.profile_snapshot,
         )
         attempt.verify_load()
         report = attempt.report()

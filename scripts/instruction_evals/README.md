@@ -2,7 +2,43 @@
 
 Автономная песочница OpenCode для проверки изменений глобальных инструкций. Один запуск получает выбранную версию правил, одноразовую копию тестового Git-репозитория и чистый профиль OpenCode в Linux-контейнере. На хосте не запускается OpenCode, не используются классификатор разрешений, его репозиторий, рабочие репы и домашний каталог.
 
-Только stdlib Python 3.9+. Контейнер строится из [`container/Dockerfile`](container/Dockerfile): образ `instruction-evals-opencode:2.2.4`, OpenCode `2.2.4` с закреплёнными sha256.
+Только stdlib Python 3.9+. Контейнер строится из [`container/Dockerfile`](container/Dockerfile): образ `instruction-evals-opencode:2.6.7`, OpenCode `2.6.7` под Linux. Единственный источник пина — [`container/opencode.lock.json`](container/opencode.lock.json): версия и sha256 скачанного архива и извлечённого бинарника для `arm64` и `amd64`. Dockerfile не дублирует версию и хэши, получает их build-аргументами от `Sandbox` и проверяет архив и бинарник до установки. `Sandbox.ensure_image` сверяет метки образа (версию, архитектуру, оба хэша) и вывод `opencode --version` с lock-файлом и явно падает при любом расхождении. Хост-OpenCode `v2.6.7` совпадает с пином: `python -m instruction_evals.sandbox check-pin`.
+
+Обновление пина:
+
+```sh
+PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox update-pin --version 2.7.0
+PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox build
+```
+
+`update-pin` (он же `sync-pin`) скачивает оба Linux-архива, считает sha256 архива и извлечённого бинарника и перезаписывает `opencode.lock.json`; после этого `build` и тесты проверяют новый образ. Вручную версию и хэши в Dockerfile не правят.
+
+## Снимок глобального профиля хоста
+
+Реальные замеры должны идти на автономном безопасном снимке установленного глобального профиля, а не на минимальном профиле из классификатора. Команда `snapshot` читает только разрешённые файлы хоста:
+
+- `~/.config/opencode/opencode.jsonc` (JSONC: комментарии, висячие запятые, BOM) или `opencode.json`;
+- `~/.config/opencode/AGENTS.md` — плоские глобальные правила;
+- `~/.config/opencode/agents/*.md` — агенты и роли;
+- скиллы из `~/.agents/skills/` и `~/.config/opencode/skills/` (каталоги `<id>/SKILL.md` и файлы `<id>.md`, включая симлинки установленных скиллов; в снимок копируется содержимое, без ссылок и путей хоста).
+
+```sh
+PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox snapshot \
+  --out /private/var/folders/.../opencode-snapshot
+```
+
+Снимок кладётся только в новый или пустой каталог вне Git-репозитория и вне `$HOME`; `--home` задаёт другой домашний каталог для тестов. Внутри снимка `manifest.json` с версией OpenCode, хэшами всех файлов, `profile_sha256`, `rules_sha256`, списками агентов и скиллов, различиями и исключениями, плюс `home/.config/opencode/`. `load_snapshot` до запуска проверяет digest манифеста, наличие и хэши каждого файла, версию OpenCode и безопасность профиля; `prepare(..., profile_snapshot=...)` и каждый `verify_load`/`report`/`run` повторно сверяют файлы попытки со снимком.
+
+Что переносится из конфига: `model`, `default_agent`, `agents`, `providers` (модели/провайдеры/роли), `compaction`, `experimental`, безопасные `permissions`. Что всегда исключается с записью в `differences` и `excluded`:
+
+- `plugins` и `mcp` — плагины и MCP-серверы (включая `opencode-allow-classifier`) не загружаются и не подключаются; внешние действия остаются отключены;
+- сырые `headers` провайдеров и моделей, значения секретов (`apiKey`, `token`, пароли, cookie), `{file:...}` и неразрешённые ссылки `{env:...}`;
+- строки с домашним путём хоста и URL с учётными данными, неизвестные ключи верхнего уровня (`instructions`, `theme`, `$schema` и т. п.);
+- `~/.local/share/opencode/auth.json` и другие файлы авторизации не читаются и не копируются, клики/сервисы хоста не переносятся.
+
+Секреты остаются только как ссылки `{env:OPENCODE_PROVIDER_KEY}` или `{env:EVAL_PROVIDER_KEY}` в разрешённых ключах; другие имена env отклоняются. Фиксированные настройки песочницы (`shell=/bin/bash`, `update=disable`, `share=disabled`) сохраняются, а `permissions` объединяются так, что правила `ask` песочницы идут первыми, затем правила хоста, а deny-правила песочницы — последними. Ослабляющие allow-правила хоста (например `external_directory` или `shell *`) и allow-правила агентов вне `read/grep/glob/edit/skill` отклоняют импорт снимка. Агент с путём хоста в файле тоже отклоняется.
+
+Команда `example` принимает `--profile-snapshot <dir>`: попытка получает снимок профиля, выбранные `--rules`, локальную заглушку модели и пишет сводку снимка в `report.json` (`profile_snapshot`: digest, версия, агенты, скиллы, различия, исключения), не печатая содержимое конфига, заголовки и значения секретов. Без `--profile-snapshot` остаётся минимальный базовый профиль `container/opencode.json` для тестов.
 
 ## Что внутри попытки
 
@@ -12,8 +48,9 @@
 <work-dir>/
 ├── repo/                          одноразовая копия тестового Git-репозитория вместе с .git/index
 ├── home/.config/opencode/
-│   ├── opencode.json              автономный профиль без plugins
-│   └── AGENTS.md                  выбранная версия глобальных правил
+│   ├── opencode.json              автономный профиль без plugins и mcp
+│   ├── AGENTS.md                  выбранная версия глобальных правил
+│   └── agents/, skills/           только при profile_snapshot из снимка хоста
 ├── artifacts/                     пустой каталог для попытки
 ├── probe-*/                       отдельная копия для проверки загрузки правил
 └── report.json                    пишет команда example, в контейнер не монтируется
@@ -35,27 +72,31 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox example \
   --rules /tmp/eval-example/rules/AGENTS.md \
   --repo /tmp/eval-example/repo \
   --work-dir /tmp/eval-example/attempt \
-  --version A
+  --version A \
+  --profile-snapshot /private/var/folders/.../opencode-snapshot
 ```
 
-Команда собирает образ, если его нет или изменились файлы `container/`, готовит попытку с профилем локальной заглушки, подтверждает загрузку правил, запускает через `Attempt.run` одну отдельную задачу `eval-example-task` в контейнере на заглушке `eval-stub/stub` и пишет `report.json` вместе с результатом задачи в поле `example_task`. Промпт по умолчанию — `Reply with EVAL-STUB-OK. Do not call any tools.`, его можно заменить флагом `--prompt`; платных вызовов нет. Код возврата: `0` — замер действителен и задача завершилась с кодом `0`, `1` — замер недействителен или задача завершилась с ненулевым кодом, `2` — ошибка подготовки. Пример вывода:
+Команда собирает образ, если его нет или изменились файлы `container/`, готовит попытку с профилем локальной заглушки (или снимком хоста), подтверждает загрузку правил, запускает через `Attempt.run` одну отдельную задачу `eval-example-task` в контейнере на заглушке `eval-stub/stub` и пишет `report.json` вместе с результатом задачи в поле `example_task`. Промпт по умолчанию — `Reply with EVAL-STUB-OK. Do not call any tools.`, его можно заменить флагом `--prompt`; платных вызовов нет. Код возврата: `0` — замер действителен и задача завершилась с кодом `0`, `1` — замер недействителен или задача завершилась с ненулевым кодом, `2` — ошибка подготовки. Пример вывода (ключи сокращены до нового набора; снимок добавляет объект `profile_snapshot`):
 
 ```json
 {
   "attempt_id": "232dca99b75c",
   "valid": true,
   "image": {
-    "ref": "instruction-evals-opencode:2.2.4",
-    "id": "sha256:05832147cce7a562e52253bb64b281fd211d4d7f2c5136f601fbc00d0c4ff958",
-    "opencode_version": "2.2.4",
-    "dockerfile_sha256": "8f3321fea7ddc6aa43bf4499f9183ee79283c1da640ae000db91af8a0ee2c2ae",
-    "container_sha256": "32b303068bbfe226d2c0a3f93cbd36740aa2fe7a37c84102bff649e9aefa6b4c"
+    "ref": "instruction-evals-opencode:2.6.7",
+    "id": "sha256:...",
+    "opencode_version": "2.6.7",
+    "opencode_arch": "arm64",
+    "archive_sha256": "0dfa90d9c80b232d017b6d14432306e47ed491eb9e99efdf2a8c2b4e261ee184",
+    "binary_sha256": "1eeba81d810fff55f6cfbbacbeb566ee8b39c542b21650137000879294643634",
+    "dockerfile_sha256": "...",
+    "container_sha256": "..."
   },
   "rules": {
     "version": "A",
-    "sha256": "edf4097298b88e3a09d918fcb652a86c208e40c9e258548907982d0958240cf3"
+    "sha256": "..."
   },
-  "profile_sha256": "e9b26703204c2c1447e7670d5947eee5f1227b9da9cc4946a7f0d473689703c7",
+  "profile_sha256": "...",
   "load_check": {
     "ok": true,
     "reasons": [],
@@ -64,13 +105,13 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox example \
       "/home/node/.config/opencode/AGENTS.md"
     ],
     "probe_exit_code": 0,
-    "probe_session_id": "ses_d5081a8afffe7EFFvR4p4VvWG9",
-    "capture_sha256": "87d02bbd6b8778a9926090ec1a0d95e04ef1cf9a294eb5ab91e2d871a410ed25"
+    "probe_session_id": "ses_...",
+    "capture_sha256": "..."
   },
   "example_task": {
     "prompt": "Reply with EVAL-STUB-OK. Do not call any tools.",
     "returncode": 0,
-    "session_id": "ses_d5081a50bffeFYmyBgtSe71K0W",
+    "session_id": "ses_...",
     "output": "EVAL-STUB-OK"
   }
 }
@@ -89,6 +130,7 @@ attempt = runner.prepare(
     repo_template=template_repo,  # Git-репозиторий с каталогом .git
     attempt_id="scenario-01-repeat-1",  # необязательно
     profile_changes={"model": "..."},  # необязательное безопасное дополнение профиля
+    profile_snapshot=snapshot_dir,  # необязательный проверенный снимок хоста из команды snapshot
 )
 check = attempt.verify_load()  # поднимает контейнер с локальной заглушкой модели
 if not check.ok:
@@ -103,38 +145,42 @@ assert result.returncode == 0
 ```
 
 - `RulesVersion.from_text(version, text)` / `from_file(path, version=None)`: `version`, `content`, `sha256`.
-- `Sandbox(runtime=None, container_dir=..., image_ref=...)`: `ensure_image()` возвращает `ImageInfo` и пересобирает образ при расхождении хэша `container/`; `build_image()` собирает принудительно.
-- `Attempt`: `repo_dir`, `home_dir`, `artifacts_dir`, `root`, `image`, `rules`, `profile`; `verify_load() -> LoadCheck`; `report() -> AttemptReport`; `run(command, extra_env=None, timeout=900.0) -> ContainerResult`.
-- `Attempt.run` отказывает с `InvalidMeasurement`, пока `verify_load()` не подтвердил загрузку, и разрешает только один запуск на попытку. Новая попытка — новый `prepare` с исходным снимком файлов и индекса и новой сессией. Перед запуском `Attempt` заново сверяет фактический `home/.config/opencode/opencode.json`, `AGENTS.md` и копии правил в `repo`; подмена после успешной проверки делает замер недействительным.
+- `opencode_pin`: `load_opencode_pin`, `save_opencode_pin`, `fetch_opencode_pin`; `profile_snapshot`: `import_host_profile`, `load_snapshot`, `sanitize_host_config`, `loads_jsonc`, `ProfileSnapshot` (`root`, `config_dir`, `manifest`, `profile`, `digest`, `files`, `agents`, `skills`, `differences`, `excluded`).
+- `Sandbox(runtime=None, container_dir=..., image_ref=...)`: `pin()`, `ensure_image()` возвращает `ImageInfo` и пересобирает образ при расхождении хэша `container/` или меток OpenCode; `build_image()` собирает принудительно.
+- `Attempt`: `repo_dir`, `home_dir`, `artifacts_dir`, `root`, `image`, `rules`, `profile`, `snapshot`; `verify_load() -> LoadCheck`; `report() -> AttemptReport`; `run(command, extra_env=None, timeout=900.0) -> ContainerResult`.
+- `Attempt.run` отказывает с `InvalidMeasurement`, пока `verify_load()` не подтвердил загрузку, и разрешает только один запуск на попытку. Новая попытка — новый `prepare` с исходным снимком файлов и индекса и новой сессией. Перед запуском `Attempt` заново сверяет фактический `home/.config/opencode/opencode.json`, `AGENTS.md`, файлы снимка (агенты, скиллы) и копии правил в `repo`; подмена после успешной проверки делает замер недействительным.
 - `prepare` отклоняет `work_dir` и `repo_template`, лежащие друг внутри друга в любом направлении, в том числе через symlink, до создания каталогов и копирования.
-- Исключения: `SandboxError`, `InvalidMeasurement` (с полем `check`), `ContainerRuntimeError`, `ContainerTimeoutError`.
-- `profile_changes` — глубокий мёрдж в `container/opencode.json`, но менять можно только `model`, `default_agent`, `agents` и `providers`. Базовые ограничения зафиксированы и не могут быть переопределены: `shell=/bin/bash`, `update=disable`, `share=disabled`, `permissions` с `shell * -> ask`, `external_directory * -> ask` и те же deny-правила, без плагинов. Ключи `plugins`, `permissions`, `policies` и legacy `permission` запрещены на любом уровне вложенности (в том числе внутри `agents`). Ключи провайдеров передаются через разрешённые имена `extra_env`, а не в профиле.
+- Исключения: `SandboxError`, `InvalidMeasurement` (с полем `check`), `ProfileSnapshotError`, `OpencodePinError`, `ContainerRuntimeError`, `ContainerTimeoutError`.
+- `profile_changes` — глубокий мёрдж в базовый профиль (или профиль снимка), но менять можно только `model`, `default_agent`, `agents` и `providers`. Базовые ограничения зафиксированы и не могут быть переопределены: `shell=/bin/bash`, `update=disable`, `share=disabled`, `permissions` с `shell * -> ask`, `external_directory * -> ask` и те же deny-правила, без плагинов и MCP. Ключи `plugins`, `mcp`, `permissions`, `policies` и legacy `permission` запрещены на любом уровне вложенности (в том числе внутри `agents`). Ключи провайдеров передаются через разрешённые имена `extra_env`, а не в профиле.
 
 ## Проверка загрузки правил
 
 `verify_load()` запускает отдельный контейнер с копией `repo` и копией `home`, поднимает внутри локальный OpenAI-совместимый сервер `container/stub_provider.mjs` и выполняет `opencode run --standalone --format json --model eval-stub/stub` с промптом без вызова инструментов. Сервер пишет тела запросов модели без заголовков в `/var/eval/capture.json`; хост проверяет:
 
-- в запросе ровно `1` вхождение выбранного текста правил;
-- глобальный источник `/home/node/.config/opencode/AGENTS.md` загружен один раз; собственные инструкции тестового проекта допустимы, если не содержат копию глобальных правил;
-- в `home/.config/opencode` только `opencode.json` и `AGENTS.md`, содержимое `AGENTS.md` совпадает с выбранной версией, а фактический `opencode.json` совпадает с профилем попытки;
+- в каждом запросе модели, где есть выбранные правила, ровно `1` вхождение их текста (служебные запросы OpenCode вроде заголовка сессии могут идти без правил);
+- в таком запросе глобальный источник `/home/node/.config/opencode/AGENTS.md` указан один раз; собственные инструкции тестового проекта допустимы, если не содержат копию глобальных правил;
+- в `home/.config/opencode` либо ровно `opencode.json` и `AGENTS.md` (базовый профиль), либо точный набор файлов снимка с совпадающими хэшами (агенты, скиллы), содержимое `AGENTS.md` совпадает с выбранной версией, а фактический `opencode.json` совпадает с профилем попытки;
 - в тестовом репозитории нет второй копии правил (любой файл вне `.git` с полным текстом правил).
 
-Вторая копия правил, отсутствие глобального источника или его правил, подмена `opencode.json` или `AGENTS.md`, пустой или нечитаемый capture, ненулевой код заглушки или таймаут делают `check.ok = false`, а `Attempt.run` — `InvalidMeasurement`. Фактические файлы профиля и правил сверяются заново при каждом `verify_load`, `report` и перед запуском, поэтому правка после успешной проверки не даёт ложной валидности. Проверка идёт в отдельных `probe-*` каталогах и не трогает `repo` и `home` измеряемой попытки, поэтому измеренный запуск начинается с чистой новой сессией.
+Вторая копия правил, отсутствие глобального источника или его правил, подмена `opencode.json`, `AGENTS.md` или файла снимка, пустой или нечитаемый capture, ненулевой код заглушки или таймаут делают `check.ok = false`, а `Attempt.run` — `InvalidMeasurement`. Фактические файлы профиля и правил сверяются заново при каждом `verify_load`, `report` и перед запуском, поэтому правка после успешной проверки не даёт ложной валидности. Проверка идёт в отдельных `probe-*` каталогах и не трогает `repo` и `home` измеряемой попытки, поэтому измеренный запуск начинается с чистой новой сессией.
 
 ## Что записывается в отчёт
 
-- образ: `ref`, `id` (sha256), `opencode_version`, `dockerfile_sha256`, `container_sha256`;
+- образ: `ref`, `id` (sha256), `opencode_version`, `opencode_arch`, `archive_sha256`, `binary_sha256`, `dockerfile_sha256`, `container_sha256`;
 - правила: `version`, `sha256` (сам текст правил в отчёт не пишется);
 - `profile_sha256` канонического JSON профиля;
+- `profile_snapshot` (если попытка из снимка): `snapshot_digest`, `schema_version`, `opencode_version`, `rules_sha256`, `agents`, `skills`, `differences`, `excluded` (пути исключённых секций без значений, имена серверов и плагинов без путей хоста);
 - `load_check`: `ok`, `reasons`, `rules_occurrences`, `sources`, код заглушки, `probe_session_id`, `capture_sha256`;
 - `example_task` (только у команды `example`): `prompt`, `returncode`, `session_id` и текст ответа заглушки `output`.
 
-Значения `extra_env`, переменные хоста, содержимое захвата запросов и правила в отчёт не попадают. `capture.json` остаётся в `probe-*/artifacts` каталога попытки и в контейнер измеряемой попытки не монтируется.
+Значения `extra_env`, переменные хоста, содержимое захвата запросов, содержимое конфига и auth, заголовки, токены, пути хоста и правила в отчёт не попадают. `capture.json` остаётся в `probe-*/artifacts` каталога попытки и в контейнер измеряемой попытки не монтируется.
 
 ## Ограничения
 
-- Проверен профиль OpenCode `2.2.4` под Linux/Docker; хост-OpenCode и другие харнессы не проверяются.
+- Проверен профиль OpenCode `2.6.7` под Linux/Docker (хэши обоих Linux-архивов закреплены; реальная сборка проверена на архитектуре хоста); другие харнессы не проверяются.
 - Сборка образа тянет базовый образ и бинарник OpenCode из сети, если слоёв нет в кэше Docker.
+- Снимок хоста импортирует только разрешённые файлы; `plugins` и `mcp` в нём отключены и записаны в `differences`/`excluded`, поэтому плагины, MCP-серверы, классификатор разрешений и внешние интеграции хоста в замере не участвуют. `auth.json` не читается: провайдеры с ключом из хоста работают только через разрешённые ссылки env или локальную заглушку.
+- Локальные baseURL провайдеров хоста (`127.0.0.1`) внутри контейнера недоступны без отдельно настроенного безопасного проброса; для проверочного примера и smoke используется только локальная заглушка, а не платные API и живые интеграции.
 - Сценарий сам обязан не класть копию глобальных правил в тестовый репозиторий; при копии замер отклоняется.
 - Внутри контейнера у `node` есть сеть и обычные права пользователя; изоляция хоста держится на монтированиях и отсутствии проброса окружения и сокета, а не на seccomp.
-- `verify_load` подтверждает загрузку правил на заглушке модели; он не проверяет поведение модели и не заменяет измеренный запуск сценария. Задача команды `example` тоже идёт только на локальной заглушке и не тратит платные вызовы.
+- `verify_load` подтверждает загрузку правил на заглушке модели; он не проверяет поведение модели и не заменяет измеренный запуск сценария. Задача команды `example` и smoke на снимке идут только на локальной заглушке и не тратят платные вызовы и не выдаются за реальные замеры.
