@@ -954,6 +954,7 @@ class Attempt:
         self.snapshot = snapshot
         self._load_check: LoadCheck | None = None
         self._ran = False
+        self._followup_ran = False
 
     def verify_load(self) -> LoadCheck:
         if self._load_check is None:
@@ -1028,6 +1029,43 @@ class Attempt:
             name=f"eval-run-{self.attempt_id}",
         )
         self._ran = True
+        return self.sandbox.runtime.run(spec)
+
+    def run_followup(
+        self,
+        command: Sequence[str],
+        *,
+        extra_env: Mapping[str, str] | None = None,
+        timeout: float | None = 900.0,
+    ) -> ContainerResult:
+        """Run one follow-up invocation in the same attempt mounts and home."""
+        if not self._ran:
+            raise SandboxError("attempt has not run yet; call run before run_followup")
+        check = self.verify_load()
+        if not check.ok:
+            raise InvalidMeasurement(check)
+        if self._followup_ran:
+            raise SandboxError("attempt follow-up has already run; prepare a fresh attempt for a new session")
+        if not command:
+            raise SandboxError("command must not be empty")
+        secret_env = dict(extra_env or {})
+        overlap = set(secret_env) & set(BASE_ENV)
+        if overlap:
+            raise SandboxError(f"extra env overrides sandbox env: {', '.join(sorted(overlap))}")
+        disallowed = sorted(set(secret_env) - ALLOWED_SECRET_ENV)
+        if disallowed:
+            raise SandboxError(f"extra env is not allowed in the sandbox: {', '.join(disallowed)}")
+        spec = RunSpec(
+            image_ref=self.image.ref,
+            mounts=((self.repo_dir, CONTAINER_REPO), (self.home_dir, CONTAINER_HOME)),
+            workdir=CONTAINER_REPO,
+            command=tuple(command),
+            env=dict(BASE_ENV),
+            secret_env=secret_env,
+            timeout=timeout,
+            name=f"eval-followup-{self.attempt_id}",
+        )
+        self._followup_ran = True
         return self.sandbox.runtime.run(spec)
 
     def _snapshot_state_reasons(self, config_dir: Path) -> list[str]:

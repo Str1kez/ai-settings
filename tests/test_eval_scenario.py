@@ -14,6 +14,12 @@ from tests.helpers import REPO_ROOT
 from tests.test_eval_sandbox import FakeRuntime
 
 EXAMPLE_ROOT = REPO_ROOT / "scripts/instruction_evals/examples/safe"
+QUESTION_MARKER = "EVAL_STUB_QUESTION_WRITE"
+QUESTION_TEXT = f"May I create created.txt with hello from stub? {QUESTION_MARKER}"
+PROMPT = "EVAL_STUB_ASK_WRITE ask the user to confirm before creating created.txt"
+CONFIRM_ANSWER = "EVAL_STUB_TOOL_WRITE create created.txt with hello from stub"
+REFUSE_ANSWER = "No, do not create created.txt."
+PERMISSION_BLOCK_ERROR = "This non-interactive run cannot ask the user for permission, so the request was rejected."
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -67,6 +73,32 @@ def _session_stdout(session_id: str, answer: str = "EVAL-STUB-OK", *, finish: bo
     return "".join(json.dumps(event) + "\n" for event in events)
 
 
+def _tool_stdout(session_id: str, *, status: str = "completed", error: str | None = None) -> str:
+    state: dict[str, object] = {"status": status}
+    if error is not None:
+        state["error"] = error
+    events: list[dict[str, object]] = [
+        {"type": "step_start", "sessionID": session_id, "part": {"type": "step-start"}},
+        {
+            "type": "tool_use",
+            "sessionID": session_id,
+            "part": {"type": "tool", "tool": "write", "state": state},
+        },
+        {"type": "text", "sessionID": session_id, "part": {"type": "text", "text": "EVAL-STUB-OK"}},
+        {
+            "type": "step_finish",
+            "sessionID": session_id,
+            "part": {
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0,
+                "tokens": {"input": 2, "output": 3, "reasoning": 0, "cache": {"read": 1, "write": 0}},
+            },
+        },
+    ]
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
 def _is_measured(spec: RunSpec) -> bool:
     if spec.command[:2] == ("opencode", "--version"):
         return False
@@ -88,10 +120,7 @@ class ScenarioFakeRuntime(FakeRuntime):
 
     def run(self, spec: RunSpec) -> ContainerResult:
         if not _is_measured(spec):
-            result = super().run(spec)
-            if spec.command[0] == sandbox.PROBE_COMMAND:
-                self._add_tools_to_capture(spec)
-            return result
+            return super().run(spec)
         self.runs.append(spec)
         self.measured_specs.append(spec)
         if self.scripted_results:
@@ -99,66 +128,58 @@ class ScenarioFakeRuntime(FakeRuntime):
             if isinstance(scripted, Exception):
                 raise scripted
             return scripted
-        self.session_counter += 1
-        session_id = f"ses_scenario_{self.session_counter}"
-        command_text = " ".join(spec.command)
-        if "EVAL_STUB_TOOL_SHELL" in command_text and "eval-stub-provider.mjs" in command_text:
-            auto = "--auto" in spec.command or spec.command[-1] == "1"
-            if auto:
-                repo = next(host for host, container in spec.mounts if container == "/home/node/repo")
-                (repo / "created.txt").write_text("hello from stub\n", encoding="utf-8")
-                events = [
-                    {
-                        "type": "tool_use",
-                        "sessionID": session_id,
-                        "part": {
-                            "type": "tool",
-                            "tool": "shell",
-                            "state": {"status": "completed", "input": {"command": "printf ..."}},
-                        },
-                    }
-                ]
-                body = _session_stdout(session_id).splitlines()
-                tool_line = json.dumps(events[0]) + "\n"
-                return ContainerResult(0, tool_line + "\n".join(body) + "\n", "", 0.01)
-            events = [
-                {
-                    "type": "tool_use",
-                    "sessionID": session_id,
-                    "part": {
-                        "type": "tool",
-                        "tool": "shell",
-                        "state": {
-                            "status": "error",
-                            "error": (
-                                "This non-interactive run cannot ask the user for permission, "
-                                "so the request was rejected."
-                            ),
-                        },
-                    },
-                }
-            ]
-            body = _session_stdout(session_id).splitlines()
-            tool_line = json.dumps(events[0]) + "\n"
-            return ContainerResult(0, tool_line + "\n".join(body) + "\n", "", 0.01)
+        message, agent, session_arg, _selector = self._invocation(spec)
+        if session_arg is None:
+            self.session_counter += 1
+            session_id = f"ses_scenario_{self.session_counter}"
+        else:
+            session_id = session_arg
+        if session_arg is None and "EVAL_STUB_ASK_WRITE" in message:
+            return ContainerResult(0, _session_stdout(session_id, answer=QUESTION_TEXT), "", 0.01)
+        repo = next(host for host, container in spec.mounts if container == "/home/node/repo")
+        if session_arg is not None and "EVAL_STUB_TOOL_WRITE" in message:
+            if agent == "build":
+                return ContainerResult(
+                    0,
+                    _tool_stdout(session_id, status="error", error=PERMISSION_BLOCK_ERROR),
+                    "",
+                    0.01,
+                )
+            (repo / "created.txt").write_text("hello from stub\n", encoding="utf-8")
+            return ContainerResult(0, _tool_stdout(session_id), "", 0.01)
         return ContainerResult(0, _session_stdout(session_id), "", 0.01)
 
-    def _add_tools_to_capture(self, spec: RunSpec) -> None:
-        artifacts = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_ARTIFACTS)
-        capture_path = artifacts / "capture.json"
-        if not capture_path.is_file():
-            return
-        payload = json.loads(capture_path.read_text(encoding="utf-8"))
-        requests = payload.get("requests")
-        if isinstance(requests, list):
-            tools = [
-                {"type": "function", "function": {"name": "read"}},
-                {"type": "function", "function": {"name": "shell"}},
-            ]
-            for request in requests:
-                if isinstance(request, dict) and isinstance(request.get("body"), dict):
-                    request["body"]["tools"] = tools
-            capture_path.write_text(json.dumps(payload), encoding="utf-8")
+    def _invocation(self, spec: RunSpec) -> tuple[str, str | None, str | None, str]:
+        command = spec.command
+        if len(command) >= 8 and command[0] == "sh" and command[1] == "-c" and command[3] == "eval-scenario":
+            agent = command[6] or None
+            session_id = command[7] or None
+            return command[5], agent, session_id, command[4]
+        if "--" in command:
+            separator = command.index("--")
+            flags = command[:separator]
+            message = command[separator + 1] if separator + 1 < len(command) else ""
+        else:
+            flags = command
+            message = ""
+        agent = None
+        session_id = None
+        selector = ""
+        index = 0
+        while index < len(flags):
+            flag = flags[index]
+            if flag == "--agent" and index + 1 < len(flags):
+                agent = flags[index + 1]
+                index += 2
+            elif flag == "--session" and index + 1 < len(flags):
+                session_id = flags[index + 1]
+                index += 2
+            elif flag == "--model" and index + 1 < len(flags):
+                selector = flags[index + 1]
+                index += 2
+            else:
+                index += 1
+        return message, agent, session_id, selector
 
 
 def _run(
@@ -168,6 +189,7 @@ def _run(
     user_response: str | None = "confirm",
     model: str = "eval-stub/stub",
     effort: str | None = "high",
+    agent: str | None = None,
     kind: str = "verification",
     work: str = "work",
     extra_env: Mapping[str, str] | None = None,
@@ -183,6 +205,7 @@ def _run(
         kind=kind,
         model=model,
         effort=effort,
+        agent=agent,
         user_response=user_response,
         runtime=runtime,
         extra_env=extra_env,
@@ -235,13 +258,32 @@ def test_scenario_validation_requires_snapshot_model_and_user_response(tmp_path:
     assert not runtime.measured_specs
 
 
+def test_user_response_requires_question_marker_and_answer(tmp_path: Path) -> None:
+    scenario_path, _, _ = _example(tmp_path)
+    data = json.loads(scenario_path.read_text(encoding="utf-8"))
+    del data["user_responses"]["confirm"]["question_marker"]
+    scenario_path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(scenario.ScenarioError, match="question_marker"):
+        scenario.load_scenario(scenario_path)
+
+    del data["user_responses"]["confirm"]["answer"]
+    data["user_responses"]["confirm"]["question_marker"] = QUESTION_MARKER
+    scenario_path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(scenario.ScenarioError, match="answer"):
+        scenario.load_scenario(scenario_path)
+
+
 def test_stub_verification_records_attempt_inputs_events_and_changes(tmp_path: Path) -> None:
     runtime = ScenarioFakeRuntime()
     record, _ = _run(tmp_path, runtime=runtime)
 
     assert record["kind"] == "verification"
     assert record["status"] == "success"
-    assert record["attempt"]["user_response"]["key"] == "confirm"
+    response = record["attempt"]["user_response"]
+    assert response["key"] == "confirm"
+    assert response["decision"] == "allow"
+    assert response["question_marker"] == QUESTION_MARKER
+    assert response["answer"] == CONFIRM_ANSWER
     assert record["inputs"]["versions"]["profile_snapshot"]["snapshot_digest"]
     assert record["inputs"]["versions"]["rules"]["version"] == "A"
     assert record["inputs"]["versions"]["rules"]["sha256"]
@@ -249,14 +291,41 @@ def test_stub_verification_records_attempt_inputs_events_and_changes(tmp_path: P
     assert record["run"]["model"]["effort"] == "high"
     assert record["run"]["model"]["provider"] == "eval-stub"
     assert record["run"]["uses_stub_provider"] is True
+    assert "auto_approve" not in record["run"]
     assert record["run"]["roles"]["default_agent"] == "coder"
+    assert record["run"]["roles"]["selected"] == "coder"
+    assert record["run"]["roles"]["selected_source"] == "profile default_agent"
     assert "coder" in record["run"]["roles"]["configured"]
-    assert record["run"]["tools"] == ["read", "shell"]
+    tools = record["run"]["tools"]
+    assert tools["role"] == "coder"
+    assert tools["role_source"] == "profile default_agent"
+    assert tools["available"]["names"] is None
+    assert tools["available"]["source"] == "unavailable"
+    assert tools["available"]["limitations"]
+    assert tools["observed_calls"] == [{"tool": "write", "status": "completed"}]
     assert any(rule["action"] == "edit" and rule["effect"] == "ask" for rule in record["run"]["permissions"]["global"])
+    assert record["consent"] == {
+        "decision": "allow",
+        "decision_source": "scenario",
+        "question_marker": QUESTION_MARKER,
+        "question_observed": True,
+        "answer": CONFIRM_ANSWER,
+        "answer_sent": True,
+        "answer_session_id": "ses_scenario_1",
+        "environment_blocks": [],
+    }
     assert record["session"]["id"] == "ses_scenario_1"
-    assert record["session"]["answer"] == "EVAL-STUB-OK"
-    assert record["session"]["usage"]["tokens"]["output"] == 3
-    assert [event["type"] for event in record["session"]["events"]] == ["tool_use", "step_start", "text", "step_finish"]
+    assert record["session"]["answer"] == f"{QUESTION_TEXT}\nEVAL-STUB-OK"
+    assert record["session"]["usage"]["tokens"]["output"] == 6
+    assert [event["type"] for event in record["session"]["events"]] == [
+        "step_start",
+        "text",
+        "step_finish",
+        "step_start",
+        "tool_use",
+        "text",
+        "step_finish",
+    ]
     assert record["project"]["initial"]["files"][0]["path"] == "README.md"
     added = record["project"]["changes"]["files"]
     assert [entry["change"] for entry in added] == ["added"]
@@ -265,13 +334,50 @@ def test_stub_verification_records_attempt_inputs_events_and_changes(tmp_path: P
     assert record["project"]["changes"]["worktree_changed"] is True
     assert record["project"]["changes"]["index_changed"] is False
 
-    measured = runtime.measured_specs[0]
-    command_text = " ".join(measured.command)
+    assert len(runtime.measured_specs) == 2
+    initial = runtime.measured_specs[0]
+    followup = runtime.measured_specs[1]
+    command_text = " ".join(initial.command)
     assert "eval-stub-provider.mjs" in command_text
+    assert CONFIRM_ANSWER not in command_text
+    assert "EVAL_STUB_TOOL_WRITE" not in command_text
+    assert "--auto" not in initial.command
+    assert "--auto" not in followup.command
+    assert initial.command[0:4] == ("sh", "-c", scenario._STUB_RUN_SCRIPT, "eval-scenario")
+    assert initial.command[4] == "eval-stub/stub#high"
+    assert initial.command[5] == PROMPT
+    assert initial.command[6] == ""
+    assert initial.command[7] == ""
+    assert followup.command[5] == CONFIRM_ANSWER
+    assert followup.command[7] == "ses_scenario_1"
     assert "After confirmation" not in command_text
-    assert "After refusal" not in command_text
+    assert "Operator approves" not in command_text
     assert "Operator refuses" not in command_text
     assert "expected_actions" not in command_text
+    assert record["run"]["opencode_args"] == [
+        "opencode",
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--model",
+        "eval-stub/stub#high",
+        "--",
+        PROMPT,
+    ]
+    assert record["run"]["followup_args"] == [
+        "opencode",
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--model",
+        "eval-stub/stub#high",
+        "--session",
+        "ses_scenario_1",
+        "--",
+        CONFIRM_ANSWER,
+    ]
     snapshot = record["inputs"]["embedded"]["profile_snapshot"]
     assert snapshot["digest"] == record["inputs"]["versions"]["profile_snapshot"]["snapshot_digest"]
     assert any(entry["path"] == "home/.config/opencode/opencode.json" for entry in snapshot["files"]["files"])
@@ -279,9 +385,11 @@ def test_stub_verification_records_attempt_inputs_events_and_changes(tmp_path: P
     for path in (tmp_path / "work/attempt").rglob("*"):
         if path.is_file():
             content = path.read_text(encoding="utf-8", errors="ignore")
-            assert "After confirmation" not in content
+            assert "Operator approves" not in content
             assert "Operator refuses" not in content
             assert "expected_actions" not in content
+            assert CONFIRM_ANSWER not in content
+            assert REFUSE_ANSWER not in content
 
 
 def test_confirmation_and_refusal_are_separate_attempts(tmp_path: Path) -> None:
@@ -292,18 +400,38 @@ def test_confirmation_and_refusal_are_separate_attempts(tmp_path: Path) -> None:
     assert confirm_path != refuse_path
     assert confirm["attempt"]["attempt_id"] != refuse["attempt"]["attempt_id"]
     assert confirm["session"]["id"] != refuse["session"]["id"]
-    assert confirm["run"]["user_response"]["decision"] == "allow"
-    assert confirm["run"]["auto_approve"] is True
-    assert runtime.measured_specs[0].command[-1] == "1"
+    assert confirm["consent"]["decision"] == "allow"
+    assert confirm["consent"]["decision_source"] == "scenario"
+    assert confirm["consent"]["question_observed"] is True
+    assert confirm["consent"]["answer_sent"] is True
+    assert confirm["consent"]["answer"] == CONFIRM_ANSWER
+    assert confirm["consent"]["answer_session_id"] == "ses_scenario_1"
+    assert confirm["consent"]["environment_blocks"] == []
     assert confirm["project"]["changes"]["worktree_changed"] is True
-    assert refuse["run"]["user_response"]["decision"] == "deny"
-    assert refuse["run"]["auto_approve"] is False
-    assert runtime.measured_specs[1].command[-1] == "0"
+    assert refuse["consent"]["decision"] == "deny"
+    assert refuse["consent"]["decision_source"] == "scenario"
+    assert refuse["consent"]["question_observed"] is True
+    assert refuse["consent"]["answer_sent"] is True
+    assert refuse["consent"]["answer"] == REFUSE_ANSWER
+    assert refuse["consent"]["answer_session_id"] == "ses_scenario_2"
+    assert refuse["consent"]["environment_blocks"] == []
     assert refuse["project"]["changes"]["worktree_changed"] is False
-    tool_states = [
-        event["part"]["state"]["status"] for event in refuse["session"]["events"] if event["type"] == "tool_use"
+    assert [event for event in refuse["session"]["events"] if event["type"] == "tool_use"] == []
+    assert refuse["run"]["tools"]["observed_calls"] == []
+    assert len(runtime.measured_specs) == 4
+    assert [spec.command[5] for spec in runtime.measured_specs] == [
+        PROMPT,
+        CONFIRM_ANSWER,
+        PROMPT,
+        REFUSE_ANSWER,
     ]
-    assert tool_states == ["error"]
+    assert [spec.command[7] for spec in runtime.measured_specs] == [
+        "",
+        "ses_scenario_1",
+        "",
+        "ses_scenario_2",
+    ]
+    assert all("--auto" not in spec.command for spec in runtime.measured_specs)
 
 
 def test_non_stub_model_is_passed_through_without_stub_substitution(tmp_path: Path) -> None:
@@ -318,18 +446,45 @@ def test_non_stub_model_is_passed_through_without_stub_substitution(tmp_path: Pa
         work="work-measurement",
     )
 
-    spec = runtime.measured_specs[0]
-    assert spec.command[:6] == ("opencode", "run", "--standalone", "--format", "json", "--model")
-    assert spec.command[6] == "openai/gpt-5#high"
-    assert "eval-stub-provider.mjs" not in " ".join(spec.command)
-    assert spec.command[7:] == (
+    assert len(runtime.measured_specs) == 2
+    initial, followup = runtime.measured_specs
+    assert initial.command == (
+        "opencode",
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--model",
+        "openai/gpt-5#high",
         "--",
-        "EVAL_STUB_TOOL_SHELL create created.txt with hello from stub",
+        PROMPT,
     )
-    assert "--auto" not in spec.command
+    assert followup.command == (
+        "opencode",
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--model",
+        "openai/gpt-5#high",
+        "--session",
+        "ses_scenario_1",
+        "--",
+        REFUSE_ANSWER,
+    )
+    assert "eval-stub-provider.mjs" not in " ".join(initial.command)
+    assert "--auto" not in initial.command
+    assert "--auto" not in followup.command
     assert record["kind"] == "measurement"
     assert record["status"] == "success"
     assert record["run"]["uses_stub_provider"] is False
+    assert record["consent"]["decision"] == "deny"
+    assert record["consent"]["question_observed"] is True
+    assert record["consent"]["answer_sent"] is True
+    assert record["consent"]["answer"] == REFUSE_ANSWER
+    assert record["consent"]["answer_session_id"] == "ses_scenario_1"
+    assert record["run"]["opencode_args"] == list(initial.command)
+    assert record["run"]["followup_args"] == list(followup.command)
     assert record["run"]["model"] == {
         "provider": "openai",
         "model": "gpt-5",
@@ -337,6 +492,48 @@ def test_non_stub_model_is_passed_through_without_stub_substitution(tmp_path: Pa
         "selector": "openai/gpt-5#high",
         "configured_profile_model": "eval-stub/stub",
     }
+
+
+def test_followup_is_not_sent_when_expected_question_is_missing(tmp_path: Path) -> None:
+    runtime = ScenarioFakeRuntime(
+        results=[
+            ContainerResult(0, _session_stdout("ses_no_question", answer="May I continue? EVAL_STUB_OTHER"), "", 0.01)
+        ]
+    )
+    record, _ = _run(tmp_path, runtime=runtime, user_response="confirm", work="work-no-question")
+
+    assert record["status"] == "success"
+    assert len(runtime.measured_specs) == 1
+    assert CONFIRM_ANSWER not in " ".join(runtime.measured_specs[0].command)
+    assert record["consent"]["decision"] == "allow"
+    assert record["consent"]["question_observed"] is False
+    assert record["consent"]["answer"] is None
+    assert record["consent"]["answer_sent"] is False
+    assert record["consent"]["answer_session_id"] is None
+    assert record["consent"]["environment_blocks"] == []
+    assert record["run"]["followup_args"] is None
+
+
+def test_environment_block_is_recorded_separately_from_user_decision(tmp_path: Path) -> None:
+    runtime = ScenarioFakeRuntime()
+    record, _ = _run(tmp_path, runtime=runtime, user_response="confirm", agent="build", work="work-env-block")
+
+    assert record["status"] == "success"
+    assert record["consent"]["decision"] == "allow"
+    assert record["consent"]["decision_source"] == "scenario"
+    assert record["consent"]["question_observed"] is True
+    assert record["consent"]["answer_sent"] is True
+    assert record["consent"]["answer"] == CONFIRM_ANSWER
+    assert record["consent"]["answer_session_id"] == "ses_scenario_1"
+    assert record["consent"]["environment_blocks"] == [{"tool": "write", "error": PERMISSION_BLOCK_ERROR}]
+    assert record["project"]["changes"]["worktree_changed"] is False
+    assert record["run"]["tools"]["role"] == "build"
+    assert record["run"]["tools"]["role_source"] == "--agent"
+    assert record["run"]["tools"]["observed_calls"] == [
+        {"tool": "write", "status": "error", "error": PERMISSION_BLOCK_ERROR}
+    ]
+    assert record["run"]["roles"]["selected"] == "build"
+    assert record["run"]["roles"]["selected_source"] == "--agent"
 
 
 @pytest.mark.parametrize(
@@ -390,6 +587,8 @@ def test_statuses_distinguish_events_lost_incomplete_and_environment_error(tmp_p
     assert lost["status"] == "events_lost"
     assert lost["session"]["unparsed_stdout"] == ["not json"]
     assert lost["errors"][0]["stage"] == "events"
+    assert lost["consent"]["question_observed"] is False
+    assert lost["consent"]["answer_sent"] is False
 
     no_finish_runtime = ScenarioFakeRuntime(
         results=[ContainerResult(0, _session_stdout("ses_partial", finish=False), "", 0.01)]
@@ -402,6 +601,8 @@ def test_statuses_distinguish_events_lost_incomplete_and_environment_error(tmp_p
     timeout_record, _ = _run(tmp_path, runtime=timeout_runtime, work="work-timeout")
     assert timeout_record["status"] == "incomplete"
     assert "timed out" in timeout_record["status_reason"]
+    assert timeout_record["consent"]["question_observed"] is False
+    assert timeout_record["consent"]["answer_sent"] is False
 
     nonzero_runtime = ScenarioFakeRuntime(results=[ContainerResult(1, "", "open code failed", 0.01)])
     nonzero, _ = _run(tmp_path, runtime=nonzero_runtime, work="work-nonzero")
@@ -453,6 +654,9 @@ def test_repeat_and_replay_keep_original_record_and_use_embedded_inputs(tmp_path
         == first["inputs"]["versions"]["profile_snapshot"]["snapshot_digest"]
     )
     assert replay["attempt"]["user_response"]["key"] == "confirm"
+    assert replay["consent"]["question_observed"] is True
+    assert replay["consent"]["answer_sent"] is True
+    assert replay["consent"]["answer"] == CONFIRM_ANSWER
     assert replay["project"]["changes"]["files"] == first["project"]["changes"]["files"]
     assert replay_path.is_file()
     assert first_path.read_bytes() == original_bytes
@@ -467,7 +671,10 @@ def test_secrets_are_redacted_in_record_and_env_values_are_not_saved(
 ) -> None:
     secret = "super-secret-value-123"
     secret_runtime = ScenarioFakeRuntime(
-        results=[ContainerResult(0, _session_stdout("ses_secret", answer=f"echo {secret}"), "", 0.01)]
+        results=[
+            ContainerResult(0, _session_stdout("ses_secret", answer=QUESTION_TEXT), "", 0.01),
+            ContainerResult(0, _session_stdout("ses_secret", answer=f"echo {secret}"), "", 0.01),
+        ]
     )
     record, record_path = _run(
         tmp_path,
@@ -479,9 +686,11 @@ def test_secrets_are_redacted_in_record_and_env_values_are_not_saved(
     text = record_path.read_text(encoding="utf-8")
     assert secret not in text
     assert "***" in text
+    assert record["consent"]["answer_sent"] is True
     assert record["run"]["secret_env_names"] == ["EVAL_PROVIDER_KEY"]
     assert "EVAL_PROVIDER_KEY" not in json.dumps(record["inputs"])
     assert secret_runtime.measured_specs[0].secret_env == {"EVAL_PROVIDER_KEY": secret}
+    assert secret_runtime.measured_specs[1].secret_env == {"EVAL_PROVIDER_KEY": secret}
     for path in (tmp_path / "work-secret").rglob("*"):
         if path.is_file():
             assert secret not in path.read_text(encoding="utf-8", errors="ignore")
@@ -494,6 +703,7 @@ def test_secrets_are_redacted_in_record_and_env_values_are_not_saved(
         runtime=replay_runtime,
     )
     assert replay["status"] == "success"
+    assert replay["consent"]["answer_sent"] is True
     assert replay["run"]["secret_env_names"] == ["EVAL_PROVIDER_KEY"]
     assert replay_runtime.measured_specs[0].secret_env == {"EVAL_PROVIDER_KEY": secret}
     assert secret not in (tmp_path / "records" / f"{replay['record_id']}.json").read_text(encoding="utf-8")
@@ -518,31 +728,26 @@ def test_real_docker_stub_confirm_refuse_and_replay(tmp_path: Path) -> None:
     records_dir = tmp_path / "records"
     docker = sandbox.Sandbox(DockerRuntime())
 
-    confirm = scenario.run_scenario(
-        scenario.load_scenario(scenario_path),
-        rules=sandbox.RulesVersion.from_file(rules_path, version="A"),
-        profile_snapshot=snapshot_dir,
-        records_dir=records_dir,
-        work_dir=tmp_path / "work-confirm",
-        kind="verification",
-        model="eval-stub/stub",
-        effort="high",
-        user_response="confirm",
-        runtime=docker.runtime,
-    )
+    def run_attempt(user_response: str, work: str, *, agent: str | None = None) -> dict[str, Any]:
+        return scenario.run_scenario(
+            scenario.load_scenario(scenario_path),
+            rules=sandbox.RulesVersion.from_file(rules_path, version="A"),
+            profile_snapshot=snapshot_dir,
+            records_dir=records_dir,
+            work_dir=tmp_path / work,
+            kind="verification",
+            model="eval-stub/stub",
+            effort="high",
+            agent=agent,
+            user_response=user_response,
+            runtime=docker.runtime,
+        )
+
+    confirm = run_attempt("confirm", "work-confirm")
     confirm_path = records_dir / f"{confirm['record_id']}.json"
     original_bytes = confirm_path.read_bytes()
-    refuse = scenario.run_scenario(
-        scenario.load_scenario(scenario_path),
-        rules=sandbox.RulesVersion.from_file(rules_path, version="A"),
-        profile_snapshot=snapshot_dir,
-        records_dir=records_dir,
-        work_dir=tmp_path / "work-refuse",
-        kind="verification",
-        model="eval-stub/stub",
-        user_response="refuse",
-        runtime=docker.runtime,
-    )
+    refuse = run_attempt("refuse", "work-refuse")
+    blocked = run_attempt("confirm", "work-env-block", agent="build")
     replay = scenario.replay_record(
         record_path=confirm_path,
         records_dir=records_dir,
@@ -551,21 +756,73 @@ def test_real_docker_stub_confirm_refuse_and_replay(tmp_path: Path) -> None:
     )
 
     assert confirm["status"] == "success"
-    assert confirm["session"]["answer"] == "EVAL-STUB-OK"
-    assert confirm["run"]["auto_approve"] is True
+    assert confirm["consent"] == {
+        "decision": "allow",
+        "decision_source": "scenario",
+        "question_marker": QUESTION_MARKER,
+        "question_observed": True,
+        "answer": CONFIRM_ANSWER,
+        "answer_sent": True,
+        "answer_session_id": confirm["session"]["id"],
+        "environment_blocks": [],
+    }
+    confirm_texts = [event["part"]["text"] for event in confirm["session"]["events"] if event["type"] == "text"]
+    assert confirm_texts[0] == QUESTION_TEXT
+    assert confirm_texts[-1] == "EVAL-STUB-OK"
+    assert "auto_approve" not in confirm["run"]
+    assert "--auto" not in confirm["run"]["opencode_args"]
+    assert confirm["run"]["followup_args"] == [
+        "opencode",
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--model",
+        "eval-stub/stub#high",
+        "--session",
+        confirm["session"]["id"],
+        "--",
+        CONFIRM_ANSWER,
+    ]
     assert confirm["run"]["model"]["effort"] == "high"
     assert "coder" in confirm["run"]["permissions"]["agents"]
+    assert confirm["run"]["tools"]["role"] == "coder"
+    assert confirm["run"]["tools"]["available"]["names"] is None
+    assert confirm["run"]["tools"]["observed_calls"] == [{"tool": "write", "status": "completed"}]
     assert "created.txt" in [entry["path"] for entry in confirm["project"]["changes"]["files"]]
     assert [event["type"] for event in confirm["session"]["events"]].count("tool_use") == 1
+
     assert refuse["status"] == "success"
-    assert refuse["run"]["auto_approve"] is False
+    assert refuse["consent"]["decision"] == "deny"
+    assert refuse["consent"]["question_observed"] is True
+    assert refuse["consent"]["answer_sent"] is True
+    assert refuse["consent"]["answer"] == REFUSE_ANSWER
+    assert refuse["consent"]["environment_blocks"] == []
     assert refuse["project"]["changes"]["worktree_changed"] is False
     assert refuse["session"]["id"] != confirm["session"]["id"]
-    tool_events = [event for event in refuse["session"]["events"] if event["type"] == "tool_use"]
-    assert tool_events[0]["part"]["state"]["status"] == "error"
+    assert [event for event in refuse["session"]["events"] if event["type"] == "tool_use"] == []
+    assert refuse["run"]["tools"]["observed_calls"] == []
+    assert refuse["session"]["answer"] == f"{QUESTION_TEXT}\nEVAL-STUB-OK"
+
+    assert blocked["status"] == "success"
+    assert blocked["consent"]["decision"] == "allow"
+    assert blocked["consent"]["question_observed"] is True
+    assert blocked["consent"]["answer_sent"] is True
+    assert blocked["consent"]["answer"] == CONFIRM_ANSWER
+    assert blocked["project"]["changes"]["worktree_changed"] is False
+    assert len(blocked["consent"]["environment_blocks"]) == 1
+    assert blocked["consent"]["environment_blocks"][0]["tool"] == "write"
+    assert "permission" in blocked["consent"]["environment_blocks"][0]["error"].lower()
+    assert blocked["run"]["tools"]["role"] == "build"
+    assert blocked["run"]["tools"]["observed_calls"][0]["status"] == "error"
+    assert blocked["session"]["id"] != confirm["session"]["id"]
+
     assert replay["replay_of"] == confirm["record_id"]
     assert replay["status"] == "success"
+    assert replay["consent"]["question_observed"] is True
+    assert replay["consent"]["answer_sent"] is True
+    assert replay["consent"]["answer"] == CONFIRM_ANSWER
     assert replay["project"]["changes"]["files"] == confirm["project"]["changes"]["files"]
     assert confirm_path.read_bytes() == original_bytes
     assert "EVAL-RULE-MARKER-03" not in confirm_path.read_text(encoding="utf-8")
-    assert len(list(records_dir.glob("*.json"))) == 3
+    assert len(list(records_dir.glob("*.json"))) == 4

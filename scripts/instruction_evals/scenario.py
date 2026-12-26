@@ -73,31 +73,37 @@ _STUB_MODEL = sandbox.PROBE_MODEL
 _SCENARIO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _STUB_RUN_SCRIPT = """set -eu
 MODEL="$1"
-PROMPT="$2"
+MESSAGE="$2"
 AGENT="$3"
-AUTO="$4"
+SESSION="$4"
 CAPTURE="$(mktemp /tmp/eval-scenario-capture.XXXXXX.json)"
 LOG="$(mktemp /tmp/eval-scenario-stub.XXXXXX.log)"
-node /usr/local/bin/eval-stub-provider.mjs "$CAPTURE" 18080 >"$LOG" 2>&1 &
+node /usr/local/bin/eval-stub-provider.mjs "$CAPTURE" 18081 >"$LOG" 2>&1 &
 STUB=$!
+node "$HOME/.eval-scenario-stub.mjs" 18080 18081 >>"$LOG" 2>&1 &
+PROXY=$!
 cleanup() {
-  kill "$STUB" 2>/dev/null || true
+  kill "$PROXY" "$STUB" 2>/dev/null || true
 }
 trap cleanup EXIT
 i=0
 while ! curl -fsS http://127.0.0.1:18080/v1/models >/dev/null 2>&1; do
   i=$((i + 1))
   if [ "$i" -ge 100 ]; then
-    echo "eval stub provider did not start" >&2
+    echo "eval scenario provider did not start" >&2
     exit 90
   fi
   sleep 0.1
 done
 set --
-if [ -n "$AGENT" ]; then set -- --agent "$AGENT"; fi
-if [ "$AUTO" = "1" ]; then set -- "$@" --auto; fi
-opencode run --standalone --format json --model "$MODEL" "$@" -- "$PROMPT"
+if [ -n "$SESSION" ]; then set -- --session "$SESSION"; fi
+if [ -n "$AGENT" ]; then set -- "$@" --agent "$AGENT"; fi
+opencode run --standalone --format json --model "$MODEL" "$@" -- "$MESSAGE"
 """
+_TOOL_AVAILABILITY_LIMITATION = (
+    "OpenCode standalone mode does not expose the tool list for the selected role; "
+    "only tool calls observed in session events are recorded."
+)
 
 
 @dataclass(frozen=True)
@@ -204,7 +210,16 @@ def _scenario_from_mapping(
         decision = _require_string(entry.get("decision"), f"scenario user_responses.{key}.decision")
         if decision not in USER_DECISIONS:
             raise ScenarioError(f"scenario user_responses.{key}.decision must be one of {', '.join(USER_DECISIONS)}")
-        normalized = {"decision": decision}
+        question_marker = _require_string(
+            entry.get("question_marker"),
+            f"scenario user_responses.{key}.question_marker",
+        )
+        answer = _require_string(entry.get("answer"), f"scenario user_responses.{key}.answer")
+        normalized = {
+            "decision": decision,
+            "question_marker": question_marker,
+            "answer": answer,
+        }
         if "note" in entry:
             normalized["note"] = _require_string(entry["note"], f"scenario user_responses.{key}.note")
         user_responses[key] = normalized
@@ -282,44 +297,51 @@ def _resolve_user_response(scenario: Scenario, key: str | None) -> dict[str, obj
         available = ", ".join(sorted(scenario.user_responses))
         raise ScenarioError(f"unknown user response {key!r}; available: {available}")
     entry = scenario.user_responses[key]
-    decision = entry["decision"]
     resolved: dict[str, object] = {
         "key": key,
-        "decision": decision,
-        "auto_approve": decision == "allow",
+        "decision": entry["decision"],
+        "question_marker": entry["question_marker"],
+        "answer": entry["answer"],
     }
     if "note" in entry:
         resolved["note"] = entry["note"]
     return resolved
 
 
-def _opencode_argv(selection: ModelSelection, prompt: str, agent: str | None, auto_approve: bool) -> list[str]:
+def _opencode_argv(
+    selection: ModelSelection,
+    message: str,
+    agent: str | None,
+    *,
+    session: str | None = None,
+) -> list[str]:
     argv = ["opencode", "run", "--standalone", "--format", "json", "--model", selection.selector]
+    if session:
+        argv.extend(["--session", session])
     if agent:
         argv.extend(["--agent", agent])
-    if auto_approve:
-        argv.append("--auto")
-    argv.extend(["--", prompt])
+    argv.extend(["--", message])
     return argv
 
 
 def _run_command(
     selection: ModelSelection,
-    prompt: str,
+    message: str,
     agent: str | None,
-    auto_approve: bool,
+    *,
+    session: str | None = None,
 ) -> tuple[str, ...]:
     if f"{selection.provider}/{selection.model}" != _STUB_MODEL:
-        return tuple(_opencode_argv(selection, prompt, agent, auto_approve))
+        return tuple(_opencode_argv(selection, message, agent, session=session))
     return (
         "sh",
         "-c",
         _STUB_RUN_SCRIPT,
         "eval-scenario",
         selection.selector,
-        prompt,
+        message,
         agent or "",
-        "1" if auto_approve else "0",
+        session or "",
     )
 
 
@@ -468,38 +490,53 @@ def _project_changes(initial: Mapping[str, object], final: Mapping[str, object])
     }
 
 
-def _tools_from_capture(attempt: sandbox.Attempt) -> list[str]:
-    captures = sorted(attempt.root.glob("probe-*/artifacts/capture.json"))
-    if not captures:
-        return []
-    try:
-        payload: object = json.loads(captures[-1].read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return []
-    if not isinstance(payload, dict):
-        return []
-    requests = payload.get("requests")
-    names: set[str] = set()
-    if isinstance(requests, list):
-        for request in reversed(requests):
-            if not isinstance(request, dict):
-                continue
-            body = request.get("body")
-            if not isinstance(body, dict):
-                continue
-            tools = body.get("tools")
-            if not isinstance(tools, list) or not tools:
-                continue
-            for tool in tools:
-                if not isinstance(tool, dict):
-                    continue
-                function = tool.get("function")
-                name = function.get("name") if isinstance(function, dict) else tool.get("name")
-                if isinstance(name, str) and name:
-                    names.add(name)
-            if names:
-                break
-    return sorted(names)
+def _observed_tool_calls(events: Sequence[Mapping[str, Any]]) -> list[dict[str, object]]:
+    calls: list[dict[str, object]] = []
+    for event in events:
+        if event.get("type") != "tool_use":
+            continue
+        part = event.get("part")
+        if not isinstance(part, dict):
+            continue
+        tool = part.get("tool")
+        if not isinstance(tool, str) or not tool:
+            continue
+        state = part.get("state")
+        status = state.get("status") if isinstance(state, dict) else None
+        entry: dict[str, object] = {
+            "tool": tool,
+            "status": status if isinstance(status, str) and status else None,
+        }
+        error = state.get("error") if isinstance(state, dict) else None
+        if isinstance(error, str) and error:
+            entry["error"] = error
+        calls.append(entry)
+    return calls
+
+
+def _environment_blocks(calls: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    blocks: list[dict[str, object]] = []
+    for call in calls:
+        error = call.get("error")
+        if not isinstance(error, str) or not error:
+            continue
+        lowered = error.lower()
+        if "cannot ask the user for permission" in lowered or ("non-interactive" in lowered and "rejected" in lowered):
+            blocks.append({"tool": call.get("tool"), "error": error})
+    return blocks
+
+
+def _tools_record(roles: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "role": roles.get("selected"),
+        "role_source": roles.get("selected_source"),
+        "available": {
+            "names": None,
+            "source": "unavailable",
+            "limitations": _TOOL_AVAILABILITY_LIMITATION,
+        },
+        "observed_calls": [],
+    }
 
 
 def _roles(attempt: sandbox.Attempt, agent: str | None) -> dict[str, object]:
@@ -514,9 +551,21 @@ def _roles(attempt: sandbox.Attempt, agent: str | None) -> dict[str, object]:
                 configured.add(path.stem)
     if attempt.snapshot is not None:
         configured.update(attempt.snapshot.agents)
+    default_agent = attempt.profile.get("default_agent")
+    if isinstance(agent, str) and agent:
+        selected = agent
+        selected_source = "--agent"
+    elif isinstance(default_agent, str) and default_agent:
+        selected = default_agent
+        selected_source = "profile default_agent"
+    else:
+        selected = "build"
+        selected_source = "opencode default"
     return {
         "agent_arg": agent,
-        "default_agent": attempt.profile.get("default_agent"),
+        "default_agent": default_agent,
+        "selected": selected,
+        "selected_source": selected_source,
         "configured": sorted(configured),
     }
 
@@ -689,6 +738,57 @@ def _parse_session(stdout: str) -> ParsedSession:
     )
 
 
+def _combine_usage(parts: Sequence[Mapping[str, object]]) -> dict[str, object] | None:
+    if not parts:
+        return None
+    total_cost = 0.0
+    tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+    for usage in parts:
+        cost = usage.get("cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            total_cost += float(cost)
+        raw_tokens = usage.get("tokens")
+        if isinstance(raw_tokens, dict):
+            for key in tokens:
+                value = raw_tokens.get(key)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    tokens[key] += value
+    return {"cost": total_cost, "tokens": tokens}
+
+
+def _phase_status(
+    session: ParsedSession,
+    returncode: int,
+    *,
+    followup: bool = False,
+) -> tuple[str, str, list[tuple[str, str]]]:
+    if followup:
+        nonzero_message = f"follow-up opencode exited with code {returncode}"
+        nonzero_stage = "followup"
+        unparsed_reason = "follow-up stdout contains non-JSON lines"
+        unparsed_message = f"follow-up stdout contains {len(session.unparsed_stdout)} non-JSON lines"
+        no_events_reason = "follow-up session produced no events"
+        no_id_reason = "follow-up session events have no session id"
+    else:
+        nonzero_message = f"opencode exited with code {returncode}"
+        nonzero_stage = "run"
+        unparsed_reason = "stdout contains non-JSON lines"
+        unparsed_message = f"stdout contains {len(session.unparsed_stdout)} non-JSON lines"
+        no_events_reason = "session produced no events"
+        no_id_reason = "session events have no session id"
+    if returncode != 0:
+        return "incomplete", nonzero_message, [(nonzero_stage, nonzero_message)]
+    if session.unparsed_stdout:
+        return "events_lost", unparsed_reason, [("events", unparsed_message)]
+    if not session.events:
+        return "events_lost", no_events_reason, [("events", no_events_reason)]
+    if session.session_id is None:
+        return "events_lost", no_id_reason, [("events", no_id_reason)]
+    if session.event_issues:
+        return "events_lost", session.event_issues[0], [("events", issue) for issue in session.event_issues]
+    return "success", "run completed with a complete event stream", []
+
+
 def _redact(value: object, secrets: Sequence[str]) -> object:
     replacements = sorted((secret for secret in secrets if secret), key=len, reverse=True)
     if not replacements:
@@ -825,20 +925,31 @@ def _run_embedded_scenario(
                 "configured_profile_model": None,
             },
             "agent_arg": agent,
-            "roles": {"agent_arg": agent, "default_agent": None, "configured": []},
-            "tools": [],
+            "roles": {
+                "agent_arg": agent,
+                "default_agent": None,
+                "selected": None,
+                "selected_source": None,
+                "configured": [],
+            },
+            "tools": _tools_record({}),
             "permissions": {"global": []},
             "user_response": copy.deepcopy(dict(user_response)) if user_response is not None else None,
-            "auto_approve": bool(user_response.get("auto_approve")) if user_response is not None else False,
-            "opencode_args": _opencode_argv(
-                selection,
-                scenario.prompt,
-                agent,
-                bool(user_response.get("auto_approve")) if user_response is not None else False,
-            ),
+            "opencode_args": _opencode_argv(selection, scenario.prompt, agent),
+            "followup_args": None,
             "uses_stub_provider": False,
             "secret_env_names": sorted(extra_env),
             "timeout_seconds": timeout,
+        },
+        "consent": {
+            "decision": user_response.get("decision") if user_response is not None else None,
+            "decision_source": "scenario" if user_response is not None else None,
+            "question_marker": user_response.get("question_marker") if user_response is not None else None,
+            "question_observed": False,
+            "answer": None,
+            "answer_sent": False,
+            "answer_session_id": None,
+            "environment_blocks": [],
         },
         "project": {"initial": None, "final": None, "changes": None},
         "session": {
@@ -906,7 +1017,9 @@ def _run_embedded_scenario(
 
     record["attempt"]["attempt_id"] = attempt.attempt_id
     record["run"]["model"]["configured_profile_model"] = attempt.profile.get("model")
-    record["run"]["roles"] = _roles(attempt, agent)
+    roles = _roles(attempt, agent)
+    record["run"]["roles"] = roles
+    record["run"]["tools"] = _tools_record(roles)
     record["run"]["permissions"] = _permissions(attempt)
     try:
         initial_state = _project_state(attempt.repo_dir, env_home)
@@ -938,14 +1051,22 @@ def _run_embedded_scenario(
         redacted = _redact_record(record, list(extra_env.values()))
         _write_record(records_dir, redacted)
         return redacted
-    record["run"]["uses_stub_provider"] = f"{selection.provider}/{selection.model}" == _STUB_MODEL
-    record["run"]["tools"] = _tools_from_capture(attempt)
-    command = _run_command(
-        selection,
-        scenario.prompt,
-        agent,
-        bool(user_response.get("auto_approve")) if user_response is not None else False,
-    )
+    uses_stub = f"{selection.provider}/{selection.model}" == _STUB_MODEL
+    record["run"]["uses_stub_provider"] = uses_stub
+    if uses_stub:
+        stub_source = Path(__file__).resolve().with_name("scenario_stub.mjs")
+        try:
+            stub_target = attempt.home_dir / ".eval-scenario-stub.mjs"
+            stub_target.write_text(stub_source.read_text(encoding="utf-8"), encoding="utf-8")
+            os.chmod(stub_target, 0o644)
+        except OSError as exc:
+            record["status"] = "environment_error"
+            record["status_reason"] = "scenario stub setup failed"
+            _record_error(record, "prepare", str(exc))
+            redacted = _redact_record(record, list(extra_env.values()))
+            _write_record(records_dir, redacted)
+            return redacted
+    command = _run_command(selection, scenario.prompt, agent)
     result: ContainerResult | None = None
     timed_out = False
     run_env_error = False
@@ -959,6 +1080,79 @@ def _run_embedded_scenario(
         record["status"] = "environment_error"
         record["status_reason"] = "container run failed"
         _record_error(record, "run", str(exc))
+
+    events: list[dict[str, Any]] = []
+    answers: list[str] = []
+    usage_parts: list[dict[str, object]] = []
+    stderr_parts: list[str] = []
+    unparsed: list[str] = []
+    stdout_parts: list[str] = []
+    session_id: str | None = None
+
+    def collect_session(session: ParsedSession, run_result: ContainerResult) -> None:
+        events.extend(copy.deepcopy(session.events))
+        if session.answer:
+            answers.append(session.answer)
+        if session.usage is not None:
+            usage_parts.append(copy.deepcopy(session.usage))
+        stderr_parts.append(run_result.stderr)
+        unparsed.extend(session.unparsed_stdout)
+        stdout_parts.append(run_result.stdout)
+
+    phase_status: tuple[str, str, list[tuple[str, str]]] | None = None
+    first_session: ParsedSession | None = None
+    if result is not None:
+        first_session = _parse_session(result.stdout)
+        session_id = first_session.session_id
+        collect_session(first_session, result)
+        phase_status = _phase_status(first_session, result.returncode)
+
+    followup_phase: tuple[str, str, list[tuple[str, str]]] | None = None
+    followup_timed_out = False
+    followup_env_error = False
+    if (
+        result is not None
+        and first_session is not None
+        and phase_status is not None
+        and phase_status[0] == "success"
+        and user_response is not None
+    ):
+        marker = user_response.get("question_marker")
+        answer_text = user_response.get("answer")
+        if (
+            isinstance(marker, str)
+            and marker
+            and isinstance(answer_text, str)
+            and answer_text
+            and marker in first_session.answer
+        ):
+            record["consent"]["question_observed"] = True
+            record["run"]["followup_args"] = _opencode_argv(selection, answer_text, agent, session=session_id)
+            followup_command = _run_command(selection, answer_text, agent, session=session_id)
+            try:
+                followup_result = attempt.run_followup(followup_command, extra_env=extra_env, timeout=timeout)
+            except ContainerTimeoutError as exc:
+                followup_timed_out = True
+                record["consent"]["answer"] = answer_text
+                record["consent"]["answer_sent"] = True
+                record["consent"]["answer_session_id"] = session_id
+                _record_error(record, "followup", str(exc))
+            except (ContainerRuntimeError, sandbox.SandboxError) as exc:
+                followup_env_error = True
+                record["status"] = "environment_error"
+                record["status_reason"] = "container follow-up failed"
+                _record_error(record, "followup", str(exc))
+            else:
+                record["consent"]["answer"] = answer_text
+                record["consent"]["answer_sent"] = True
+                record["consent"]["answer_session_id"] = session_id
+                followup_session = _parse_session(followup_result.stdout)
+                collect_session(followup_session, followup_result)
+                followup_phase = _phase_status(followup_session, followup_result.returncode, followup=True)
+                if followup_phase[0] == "success" and followup_session.session_id != session_id:
+                    message = "follow-up session events use a different session id"
+                    followup_phase = ("events_lost", message, [("events", message)])
+
     final_state: dict[str, object] | None = None
     final_state_error: str | None = None
     try:
@@ -971,49 +1165,43 @@ def _run_embedded_scenario(
     if final_state is not None:
         record["project"]["final"] = final_state
         record["project"]["changes"] = _project_changes(initial_state, final_state)
-    if result is not None:
-        session = _parse_session(result.stdout)
+    if stdout_parts:
         record["session"] = {
-            "id": session.session_id,
-            "events": copy.deepcopy(session.events),
-            "answer": session.answer,
-            "usage": copy.deepcopy(session.usage),
-            "stderr": result.stderr,
-            "unparsed_stdout": session.unparsed_stdout,
-            "stdout_sha256": _sha256_text(result.stdout),
+            "id": session_id,
+            "events": events,
+            "answer": "\n".join(answers),
+            "usage": _combine_usage(usage_parts),
+            "stderr": "".join(stderr_parts),
+            "unparsed_stdout": unparsed,
+            "stdout_sha256": _sha256_text("".join(stdout_parts)),
         }
-        if final_state_error is None:
-            if result.returncode != 0:
+    observed_calls = _observed_tool_calls(events)
+    record["run"]["tools"]["observed_calls"] = observed_calls
+    record["consent"]["environment_blocks"] = _environment_blocks(observed_calls)
+    if final_state_error is None:
+        if run_env_error or followup_env_error:
+            pass
+        elif result is None:
+            if timed_out:
                 record["status"] = "incomplete"
-                record["status_reason"] = f"opencode exited with code {result.returncode}"
-                _record_error(record, "run", f"opencode exited with code {result.returncode}")
-            elif session.unparsed_stdout:
-                record["status"] = "events_lost"
-                record["status_reason"] = "stdout contains non-JSON lines"
-                _record_error(record, "events", f"stdout contains {len(session.unparsed_stdout)} non-JSON lines")
-            elif not session.events:
-                record["status"] = "events_lost"
-                record["status_reason"] = "session produced no events"
-                _record_error(record, "events", "session produced no events")
-            elif session.session_id is None:
-                record["status"] = "events_lost"
-                record["status_reason"] = "session events have no session id"
-                _record_error(record, "events", "session events have no session id")
-            elif session.event_issues:
-                record["status"] = "events_lost"
-                record["status_reason"] = session.event_issues[0]
-                for issue in session.event_issues:
-                    _record_error(record, "events", issue)
+                record["status_reason"] = f"run timed out after {timeout}s"
             else:
-                record["status"] = "success"
-                record["status_reason"] = "run completed with a complete event stream"
-    elif timed_out:
-        if final_state_error is None:
-            record["status"] = "incomplete"
-            record["status_reason"] = f"run timed out after {timeout}s"
-    elif not run_env_error and final_state_error is None:
-        record["status"] = "incomplete"
-        record["status_reason"] = "run did not return a result"
+                record["status"] = "incomplete"
+                record["status_reason"] = "run did not return a result"
+        elif phase_status is not None:
+            record["status"] = phase_status[0]
+            record["status_reason"] = phase_status[1]
+            for stage, message in phase_status[2]:
+                _record_error(record, stage, message)
+            if phase_status[0] == "success":
+                if followup_timed_out:
+                    record["status"] = "incomplete"
+                    record["status_reason"] = f"follow-up timed out after {timeout}s"
+                elif followup_phase is not None:
+                    record["status"] = followup_phase[0]
+                    record["status_reason"] = followup_phase[1]
+                    for stage, message in followup_phase[2]:
+                        _record_error(record, stage, message)
     redacted = _redact_record(record, list(extra_env.values()))
     _write_record(records_dir, redacted)
     return redacted
@@ -1182,10 +1370,7 @@ def replay_record(
     expected_response = _resolve_user_response(scenario, user_key)
     if expected_response != recorded_run_response:
         raise ScenarioError("record user response does not match the recorded scenario decision")
-    expected_auto = bool(expected_response.get("auto_approve")) if expected_response is not None else False
-    if run_meta.get("auto_approve") is not expected_auto:
-        raise ScenarioError("record run.auto_approve does not match the recorded user response")
-    expected_args = _opencode_argv(selection, scenario.prompt, agent, expected_auto)
+    expected_args = _opencode_argv(selection, scenario.prompt, agent)
     if run_meta.get("opencode_args") != expected_args:
         raise ScenarioError("record run.opencode_args does not match the recorded prompt, agent and user response")
     recorded_timeout = run_meta.get("timeout_seconds")
