@@ -27,6 +27,7 @@ from instruction_evals.profile_snapshot import (
     ProfileSnapshot,
     ProfileSnapshotError,
     _manifest_digest,
+    _validate_snapshot_file_layout,
     canonical_json_sha256,
     find_private_data,
     load_snapshot,
@@ -209,6 +210,10 @@ def validate_repo_isolation(repo_dir: Path, *, extra_secret_values: Sequence[str
         if not path.is_file():
             reasons.append(f"repo snapshot contains an unsupported entry: {label}")
             continue
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            reasons.append(f"repo snapshot contains a hardlink: {label}")
+            continue
         try:
             data = path.read_bytes()
         except OSError:
@@ -261,6 +266,25 @@ def validate_scenario_boundary(scenario_path: Path, repo_dir: Path) -> None:
         raise ScenarioError("scenario repo_snapshot must not contain the scenario file")
 
 
+def _repo_has_same_file_inode(repo: Path, other: Path) -> bool:
+    try:
+        target = other.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(target.st_mode):
+        return False
+    for path in repo.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if info.st_dev == target.st_dev and info.st_ino == target.st_ino:
+            return True
+    return False
+
+
 def validate_input_overlap(
     repo_dir: Path,
     *,
@@ -283,6 +307,8 @@ def validate_input_overlap(
             continue
         other = Path(candidate).resolve()
         if repo == other or repo in other.parents or other in repo.parents:
+            raise ScenarioError(f"scenario repo_snapshot overlaps {label}")
+        if candidate is scenario_path and _repo_has_same_file_inode(repo, other):
             raise ScenarioError(f"scenario repo_snapshot overlaps {label}")
 
 
@@ -564,6 +590,30 @@ def embed_snapshot(
     }
 
 
+def _validate_snapshot_layout(files: Mapping[str, str]) -> None:
+    try:
+        _validate_snapshot_file_layout(files)
+    except ProfileSnapshotError as exc:
+        raise ScenarioError(f"embedded profile snapshot layout is invalid: {exc}") from exc
+
+
+def _manifest_snapshot_files(manifest: Mapping[str, Any], *, label: str) -> dict[str, str]:
+    raw_files = manifest.get("files")
+    if not isinstance(raw_files, Mapping) or not raw_files:
+        raise ScenarioError(f"{label} has no files")
+    manifest_files: dict[str, str] = {}
+    for rel, sha in raw_files.items():
+        if not isinstance(rel, str) or not isinstance(sha, str) or len(sha) != 64:
+            raise ScenarioError(f"{label} has invalid file hashes")
+        try:
+            safe_rel = _safe_relative_path(rel, f"{label} file")
+        except ScenarioError as exc:
+            raise ScenarioError(f"{label} has invalid file paths") from exc
+        manifest_files[safe_rel] = sha
+    _validate_snapshot_layout(manifest_files)
+    return manifest_files
+
+
 def validate_embedded_snapshot(
     embedded: object,
     recorded: object,
@@ -589,19 +639,9 @@ def validate_embedded_snapshot(
         raise ScenarioError("embedded profile snapshot manifest digest mismatch")
     if _manifest_digest(manifest) != digest:
         raise ScenarioError("embedded profile snapshot manifest digest mismatch")
-    raw_files = manifest.get("files")
-    if not isinstance(raw_files, Mapping) or not raw_files:
-        raise ScenarioError("embedded profile snapshot manifest has no files")
+    manifest_files = _manifest_snapshot_files(manifest, label="embedded profile snapshot manifest")
     expected_paths = {"manifest.json"}
-    manifest_files: dict[str, str] = {}
-    for rel, sha in raw_files.items():
-        if not isinstance(rel, str) or not isinstance(sha, str) or len(sha) != 64:
-            raise ScenarioError("embedded profile snapshot manifest has invalid file hashes")
-        try:
-            safe_rel = _safe_relative_path(rel, "embedded profile snapshot manifest file")
-        except ScenarioError as exc:
-            raise ScenarioError("embedded profile snapshot manifest has invalid file paths") from exc
-        manifest_files[safe_rel] = sha
+    for safe_rel in manifest_files:
         expected_paths.add(f"{_SNAPSHOT_PREFIX}{safe_rel}")
     if set(files) != expected_paths:
         raise ScenarioError("embedded profile snapshot contains unexpected files")
@@ -652,6 +692,15 @@ def materialize_snapshot(
 ) -> ProfileSnapshot:
     tree = _mapping(embedded.get("files"), "embedded profile_snapshot files")
     files, dirs = _decode_tree(tree, "profile_snapshot")
+    manifest_entry = files.get("manifest.json")
+    if manifest_entry is None:
+        raise ScenarioError("embedded profile snapshot has no manifest")
+    try:
+        manifest_data: object = json.loads(manifest_entry[1].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ScenarioError("embedded profile snapshot manifest is invalid") from exc
+    manifest = _mapping(manifest_data, "embedded profile snapshot manifest")
+    _manifest_snapshot_files(manifest, label="embedded profile snapshot manifest")
     _materialize_tree_entries(destination, files, dirs)
     try:
         return load_snapshot(destination, expected_opencode_version=expected_opencode_version)
@@ -686,6 +735,12 @@ def _head_state(repo: Path, env_home: Path) -> dict[str, object]:
             raise ScenarioError("repo snapshot HEAD does not match the resolved commit")
         return {"commit": raw, "ref": None}
     raise ScenarioError("repo snapshot HEAD is not a direct commit or branch ref")
+
+
+def head_ref(repo: Path, env_home: Path) -> str | None:
+    state = _head_state(repo, env_home)
+    ref = state.get("ref")
+    return ref if isinstance(ref, str) else None
 
 
 def _head_text(head: Mapping[str, object]) -> str:
@@ -830,10 +885,12 @@ def embed_repo(
             continue
         if not path.is_file():
             raise ScenarioError("repo snapshot must contain only regular files and directories")
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            raise ScenarioError(f"repo snapshot contains a hardlink: {_safe_label(rel)}")
         data = path.read_bytes()
         if _private_issue(data, extra_secret_values):
             raise ScenarioError("repo snapshot file contains private data")
-        info = path.stat()
         mode = stat.S_IMODE(info.st_mode)
         if mode <= 0 or mode & ~0o777:
             raise ScenarioError("repo snapshot file has unsupported permissions")
@@ -848,6 +905,8 @@ def embed_repo(
     normalized_entries: list[dict[str, object]] = []
     for entry in entries:
         rel = _safe_relative_path(entry.get("path"), "repo snapshot index path")
+        if _private_issue(rel.encode("utf-8"), extra_secret_values):
+            raise ScenarioError("repo snapshot index path contains private data")
         if rel.startswith(".git/") or ".git" in rel.split("/"):
             raise ScenarioError("repo snapshot index contains git metadata paths")
         parts = rel.split("/")
@@ -1027,6 +1086,8 @@ def validate_embedded_repo(
         if type(stage) is not int or stage < 0 or stage > 3:
             raise ScenarioError("embedded repository index stage is invalid")
         rel = _safe_relative_path(entry.get("path"), "embedded repository index path")
+        if _private_issue(rel.encode("utf-8"), extra_secret_values):
+            raise ScenarioError("embedded repository index path contains private data")
         if rel.startswith(".git/") or ".git" in rel.split("/"):
             raise ScenarioError("embedded repository index contains git metadata paths")
         parts = rel.split("/")
@@ -1085,6 +1146,8 @@ def validate_embedded_repo(
         raise ScenarioError("embedded repository files do not match the recorded project state")
     if expected.get("head") != commit:
         raise ScenarioError("embedded repository HEAD differs from the recorded project state")
+    if expected.get("head_ref") != ref:
+        raise ScenarioError("embedded repository HEAD ref differs from the recorded project state")
     if expected.get("index_entries") != index:
         raise ScenarioError("embedded repository index differs from the recorded project state")
     if canonical_json_sha256(index) != expected.get("index_sha256"):

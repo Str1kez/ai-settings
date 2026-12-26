@@ -51,6 +51,7 @@ from instruction_evals.scenario_inputs import (
     embed_rules,
     embed_snapshot,
     head_commit,
+    head_ref,
     index_entries,
     load_embedded_rules,
     materialize_repo,
@@ -421,6 +422,7 @@ def _project_state(repo: Path, env_home: Path) -> dict[str, object]:
     index_file = repo / ".git" / "index"
     return {
         "head": head_commit(repo, env_home),
+        "head_ref": head_ref(repo, env_home),
         "worktree_sha256": canonical_json_sha256(manifest),
         "files": manifest,
         "index_sha256": canonical_json_sha256(entries),
@@ -1299,7 +1301,7 @@ def run_scenario(
 
 
 def _project_state_matches(actual: Mapping[str, object], expected: Mapping[str, object]) -> bool:
-    for key in ("head", "worktree_sha256", "files", "index_sha256", "index_entries"):
+    for key in ("head", "head_ref", "worktree_sha256", "files", "index_sha256", "index_entries"):
         if actual.get(key) != expected.get(key):
             return False
     return True
