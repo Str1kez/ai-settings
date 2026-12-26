@@ -787,7 +787,8 @@ def test_real_docker_stub_confirm_refuse_and_replay(tmp_path: Path) -> None:
     assert confirm["run"]["model"]["effort"] == "high"
     assert "coder" in confirm["run"]["permissions"]["agents"]
     assert confirm["run"]["tools"]["role"] == "coder"
-    assert confirm["run"]["tools"]["available"]["names"] is None
+    available = confirm["run"]["tools"]["available"]
+    assert "write" in available["names"] and available["source"] == "stub-proxy request body.tools[].function.name"
     assert confirm["run"]["tools"]["observed_calls"] == [{"tool": "write", "status": "completed"}]
     assert "created.txt" in [entry["path"] for entry in confirm["project"]["changes"]["files"]]
     assert [event["type"] for event in confirm["session"]["events"]].count("tool_use") == 1

@@ -78,9 +78,11 @@ AGENT="$3"
 SESSION="$4"
 CAPTURE="$(mktemp /tmp/eval-scenario-capture.XXXXXX.json)"
 LOG="$(mktemp /tmp/eval-scenario-stub.XXXXXX.log)"
+TOOLS="$HOME/.eval-scenario-tools.json"
+rm -f "$TOOLS"
 node /usr/local/bin/eval-stub-provider.mjs "$CAPTURE" 18081 >"$LOG" 2>&1 &
 STUB=$!
-node "$HOME/.eval-scenario-stub.mjs" 18080 18081 >>"$LOG" 2>&1 &
+node "$HOME/.eval-scenario-stub.mjs" 18080 18081 "$TOOLS" >>"$LOG" 2>&1 &
 PROXY=$!
 cleanup() {
   kill "$PROXY" "$STUB" 2>/dev/null || true
@@ -104,6 +106,8 @@ _TOOL_AVAILABILITY_LIMITATION = (
     "OpenCode standalone mode does not expose the tool list for the selected role; "
     "only tool calls observed in session events are recorded."
 )
+_STUB_TOOLS_FILENAME = ".eval-scenario-tools.json"
+_STUB_TOOLS_SOURCE = "stub-proxy request body.tools[].function.name"
 
 
 @dataclass(frozen=True)
@@ -536,6 +540,29 @@ def _tools_record(roles: Mapping[str, object]) -> dict[str, object]:
             "limitations": _TOOL_AVAILABILITY_LIMITATION,
         },
         "observed_calls": [],
+    }
+
+
+def _stub_available_tools(attempt: sandbox.Attempt) -> dict[str, object]:
+    path = attempt.home_dir / _STUB_TOOLS_FILENAME
+    try:
+        payload: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {
+            "names": None,
+            "source": "unavailable",
+            "limitations": _TOOL_AVAILABILITY_LIMITATION,
+        }
+    if not isinstance(payload, list) or not all(isinstance(item, str) and item for item in payload):
+        return {
+            "names": None,
+            "source": "unavailable",
+            "limitations": _TOOL_AVAILABILITY_LIMITATION,
+        }
+    return {
+        "names": list(payload),
+        "source": _STUB_TOOLS_SOURCE,
+        "limitations": "Names come from the local stub proxy main request; title requests are excluded.",
     }
 
 
@@ -1177,6 +1204,8 @@ def _run_embedded_scenario(
         }
     observed_calls = _observed_tool_calls(events)
     record["run"]["tools"]["observed_calls"] = observed_calls
+    if uses_stub:
+        record["run"]["tools"]["available"] = _stub_available_tools(attempt)
     record["consent"]["environment_blocks"] = _environment_blocks(observed_calls)
     if final_state_error is None:
         if run_env_error or followup_env_error:
