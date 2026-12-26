@@ -17,7 +17,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import urlsplit
 
 SNAPSHOT_SCHEMA_VERSION = 1
 SNAPSHOT_MANIFEST = "manifest.json"
@@ -153,6 +152,8 @@ _TOKEN_PLACEHOLDER_MARKERS = (
     "xxxx",
     "000000",
 )
+_URL_CREDENTIALS_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/'\"`<>]+@")
+_SAFE_METADATA_RE = re.compile(r"^[A-Za-z0-9$_.@+-][A-Za-z0-9$_.@+/-]{0,127}$")
 
 _DROP = object()
 
@@ -167,6 +168,14 @@ def _is_under(path: Path, root: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _is_safe_metadata(value: str) -> bool:
+    return _SAFE_METADATA_RE.fullmatch(value) is not None
+
+
+def _contains_url_credentials(text: str) -> bool:
+    return _URL_CREDENTIALS_RE.search(text) is not None
 
 
 def _is_placeholder_user(user: str) -> bool:
@@ -220,6 +229,8 @@ class _PrivacyScan:
                 return "host path"
         if _contains_private_path(text):
             return "host path"
+        if _contains_url_credentials(text):
+            return "secret"
         if _contains_token(text):
             return "secret"
         for literal in self.secret_literals:
@@ -228,8 +239,10 @@ class _PrivacyScan:
         return None
 
 
-def _safe_label(value: str, privacy: _PrivacyScan) -> str:
-    return "<private>" if privacy.find(value) is not None else value
+def _safe_label(value: str, privacy: _PrivacyScan, *, fallback: str = "<private>") -> str:
+    if privacy.find(value) is not None or not _is_safe_metadata(value):
+        return fallback
+    return value
 
 
 def _validate_private_text(label: str, text: str, privacy: _PrivacyScan) -> None:
@@ -439,7 +452,7 @@ def _sanitize_value(value: object, path: str, ctx: _SanitizeContext) -> object:
         result: dict[str, object] = {}
         for index, (raw_key, child) in enumerate(value.items()):
             key = str(raw_key)
-            if ctx.privacy.find(key) is not None:
+            if ctx.privacy.find(key) is not None or not _is_safe_metadata(key):
                 safe_path = f"{path}.<private-key@{index}>" if path else f"<private-key@{index}>"
                 ctx.private_keys.append(safe_path)
                 ctx.note(f"private config key excluded: {safe_path}")
@@ -466,6 +479,9 @@ def _sanitize_value(value: object, path: str, ctx: _SanitizeContext) -> object:
                         ctx.dropped_env_refs.append(child_path)
                         ctx.note(f"unapproved env names excluded: {child_path}")
                     continue
+                ctx.dropped_env_refs.append(child_path)
+                ctx.note(f"unapproved env names excluded: {child_path}")
+                continue
             if _SECRET_KEY_RE.match(key):
                 approved = _approved_env_ref(child, ctx.allowed_env)
                 if approved is None:
@@ -489,6 +505,10 @@ def _sanitize_value(value: object, path: str, ctx: _SanitizeContext) -> object:
             ctx.dropped_env_refs.append(path)
             ctx.note(f"unapproved env reference excluded: {path}")
             return _DROP
+        if _contains_url_credentials(value):
+            ctx.dropped_secrets.append(path)
+            ctx.note(f"URL credentials excluded: {path}")
+            return _DROP
         issue = ctx.privacy.find(value)
         if issue == "host path":
             ctx.dropped_host_paths.append(path)
@@ -498,12 +518,6 @@ def _sanitize_value(value: object, path: str, ctx: _SanitizeContext) -> object:
             ctx.dropped_secrets.append(path)
             ctx.note(f"secret value excluded: {path}")
             return _DROP
-        if re.match(r"^https?://", value):
-            parts = urlsplit(value)
-            if parts.username is not None or parts.password is not None:
-                ctx.dropped_secrets.append(path)
-                ctx.note(f"URL credentials excluded: {path}")
-                return _DROP
         return value
     if isinstance(value, list):
         items: list[object] = []
@@ -550,9 +564,9 @@ def _shell_allow_is_safe(resource: str) -> bool:
         return False
     if not all(re.fullmatch(r"[A-Za-z0-9_./:=@+-]+", word) for word in literal):
         return False
-    command = PurePosixPath(literal[0]).name.lower()
+    command = literal[0]
     if command == "git":
-        return len(literal) >= 2 and literal[1].lower() in _SAFE_GIT_SUBCOMMANDS
+        return len(literal) >= 2 and literal[1] in _SAFE_GIT_SUBCOMMANDS
     return command in _SAFE_SHELL_COMMANDS
 
 
@@ -600,6 +614,10 @@ def _sanitize_host_permissions(raw: object, path: str, ctx: _SanitizeContext) ->
     for index, item in enumerate(raw):
         rule_path = f"{path}[{index}]"
         rule = _validate_rule(item, rule_path)
+        if any(ctx.privacy.find(rule[field]) is not None for field in ("action", "resource", "effect")):
+            ctx.excluded_permission_rules.append(rule_path)
+            ctx.note(f"private permission rule excluded: {rule_path}")
+            continue
         if rule["effect"] == "allow":
             _validate_allow_rule_structure(rule, rule_path, agent=False)
             if rule["action"] == "shell" and not _shell_allow_is_safe(rule["resource"]):
@@ -638,7 +656,7 @@ def _merge_permissions(base_permissions: object, host_permissions: list[dict[str
     return merged
 
 
-def _plugin_label(entry: object) -> tuple[str, bool]:
+def _plugin_label(entry: object, privacy: _PrivacyScan) -> tuple[str, bool]:
     package = entry
     if isinstance(entry, Mapping):
         package = entry.get("package") or entry.get("name") or ""
@@ -650,14 +668,13 @@ def _plugin_label(entry: object) -> tuple[str, bool]:
         return ("opencode-allow-classifier" if classifier else "<local plugin>", classifier)
     if classifier:
         return "opencode-allow-classifier", True
-    return package or "<plugin>", False
+    return _safe_label(package, privacy, fallback="<plugin>"), False
 
 
 def _exclude_plugins(raw: object, ctx: _SanitizeContext) -> None:
     entries = raw if isinstance(raw, list) else [raw]
     for entry in entries:
-        label, classifier = _plugin_label(entry)
-        label = _safe_label(label, ctx.privacy)
+        label, classifier = _plugin_label(entry, ctx.privacy)
         ctx.excluded_plugins.append({"id": label, "classifier": classifier})
         reason = "plugin excluded (permission classifier)" if classifier else "plugin excluded"
         ctx.note(f"{reason}: {label}")
@@ -668,7 +685,9 @@ def _exclude_mcp(raw: object, ctx: _SanitizeContext) -> None:
     if isinstance(raw, Mapping):
         servers = raw.get("servers")
         source = servers if isinstance(servers, Mapping) else raw
-        names = sorted(_safe_label(str(name), ctx.privacy) for name in source if str(name) not in {"timeout"})
+        names = sorted(
+            _safe_label(str(name), ctx.privacy, fallback="<mcp>") for name in source if str(name) not in {"timeout"}
+        )
     if not names:
         ctx.note("MCP configuration excluded")
     for name in names:
@@ -722,8 +741,9 @@ def sanitize_host_config(
             ctx.private_keys.append(safe_key)
             ctx.note(f"private config key excluded: {safe_key}")
             continue
-        ctx.excluded_config_keys.append(key)
-        ctx.note(f"config key excluded: {key}")
+        safe_key = _safe_label(key, ctx.privacy, fallback=f"<key@{index}>")
+        ctx.excluded_config_keys.append(safe_key)
+        ctx.note(f"config key excluded: {safe_key}")
     if "$schema" in config:
         ctx.excluded_config_keys.append("$schema")
         ctx.note("config key excluded: $schema")
@@ -754,26 +774,38 @@ def _validate_profile_string(value: str, path: str, privacy: _PrivacyScan) -> No
     env_names = _ENV_REF_RE.findall(value)
     if any(name not in ALLOWED_SECRET_ENV for name in env_names):
         raise ProfileSnapshotError(f"snapshot profile contains an unapproved env reference: {path}")
+    if _contains_url_credentials(value):
+        raise ProfileSnapshotError(f"snapshot profile contains URL credentials: {path}")
     issue = privacy.find(value)
     if issue == "host path":
         raise ProfileSnapshotError(f"snapshot profile contains a host path: {path}")
     if issue == "secret":
         raise ProfileSnapshotError(f"snapshot profile contains private data: {path}")
-    if re.match(r"^https?://", value):
-        parts = urlsplit(value)
-        if parts.username is not None or parts.password is not None:
-            raise ProfileSnapshotError(f"snapshot profile contains URL credentials: {path}")
+
+
+def _validate_profile_env(child: object, path: str) -> None:
+    if isinstance(child, str):
+        names = [child]
+    elif isinstance(child, list) and all(isinstance(item, str) for item in child):
+        names = [str(item) for item in child]
+    else:
+        raise ProfileSnapshotError(f"snapshot profile contains an invalid env reference: {path}")
+    if any(name not in ALLOWED_SECRET_ENV for name in names):
+        raise ProfileSnapshotError(f"snapshot profile contains an unapproved env reference: {path}")
 
 
 def _validate_profile_value(value: object, path: str, privacy: _PrivacyScan) -> None:
     if isinstance(value, Mapping):
         for raw_key, child in value.items():
             key = str(raw_key)
-            if privacy.find(key) is not None:
+            if privacy.find(key) is not None or not _is_safe_metadata(key):
                 raise ProfileSnapshotError(f"snapshot profile contains private data in a key at {path or '<root>'}")
             child_path = f"{path}.{key}" if path else key
             if key in _RESTRICTED_PROFILE_KEYS:
                 raise ProfileSnapshotError(f"snapshot profile contains forbidden key: {child_path}")
+            if key == "env":
+                _validate_profile_env(child, child_path)
+                continue
             if _SECRET_KEY_RE.match(key):
                 if _approved_env_ref(child, ALLOWED_SECRET_ENV) is None:
                     raise ProfileSnapshotError(f"snapshot profile contains a raw secret: {child_path}")
@@ -830,57 +862,145 @@ def validate_snapshot_profile(
                 _validate_agent_permissions(agent["permissions"], f"snapshot.agents.{safe_name}.permissions")
 
 
+_YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(.*)$")
+_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-][0-9]?|[0-9][+-]?)?$")
+
+
 def _validate_frontmatter_permissions(text: str, label: str) -> None:
+    if text.startswith("\ufeff"):
+        text = text[1:]
     lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].rstrip() != "---":
         return
-    end = next((index for index in range(1, len(lines)) if lines[index].strip() == "---"), None)
+    end = next((index for index in range(1, len(lines)) if lines[index].rstrip() == "---"), None)
     if end is None:
         raise ProfileSnapshotError(f"{label}: unterminated frontmatter")
-    frontmatter = lines[1:end]
-    start = next(
-        (index for index, line in enumerate(frontmatter) if re.match(r"^permissions\s*:", line)),
-        None,
-    )
-    if start is None:
-        return
-    remainder = frontmatter[start].split(":", 1)[1].strip()
-    if remainder == "[]":
-        return
-    if remainder:
+    permissions = _parse_agent_frontmatter(lines[1:end], label)
+    if permissions is not None:
+        _validate_agent_permissions(permissions, f"{label}.permissions")
+
+
+def _parse_agent_frontmatter(lines: list[str], label: str) -> list[dict[str, str]] | None:
+    permissions: list[dict[str, str]] | None = None
+    seen: set[str] = set()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[0].isspace():
+            raise ProfileSnapshotError(f"{label}: unsupported frontmatter syntax")
+        match = _YAML_KEY_RE.match(line)
+        if match is None:
+            raise ProfileSnapshotError(f"{label}: unsupported frontmatter syntax")
+        key = match.group(1)
+        raw = match.group(2).strip()
+        if key in seen:
+            raise ProfileSnapshotError(f"{label}: duplicate frontmatter key")
+        seen.add(key)
+        if key == "permissions":
+            permissions, index = _parse_permissions_block(raw, lines, index, label)
+            continue
+        if raw[:1] in {"|", ">"}:
+            if _BLOCK_SCALAR_RE.fullmatch(raw) is None:
+                raise ProfileSnapshotError(f"{label}: unsupported frontmatter syntax")
+            index = _skip_block_scalar(lines, index, label)
+            continue
+        if raw and raw[0] in "&*!{@`":
+            raise ProfileSnapshotError(f"{label}: unsupported frontmatter syntax")
+        if raw.startswith("["):
+            if not raw.endswith("]"):
+                raise ProfileSnapshotError(f"{label}: unsupported frontmatter syntax")
+            for item in raw[1:-1].split(","):
+                if item.strip() and not _is_safe_metadata(item.strip()):
+                    raise ProfileSnapshotError(f"{label}: unsupported frontmatter syntax")
+    return permissions
+
+
+def _skip_block_scalar(lines: list[str], index: int, label: str) -> int:
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            index += 1
+            continue
+        if not line[0].isspace():
+            break
+        if line.startswith("\t"):
+            raise ProfileSnapshotError(f"{label}: unsupported frontmatter syntax")
+        index += 1
+    return index
+
+
+def _parse_permissions_block(raw: str, lines: list[str], index: int, label: str) -> tuple[list[dict[str, str]], int]:
+    if raw == "[]":
+        return [], index
+    if raw:
         raise ProfileSnapshotError(f"{label}: unsupported agent permissions format")
     entries: list[dict[str, str]] = []
     current: dict[str, str] | None = None
-    for line in frontmatter[start + 1 :]:
-        stripped = line.strip()
-        if line and not line[0].isspace() and not stripped.startswith("-"):
-            break
-        if not stripped or stripped.startswith("#"):
+    item_indent: int | None = None
+    field_indent: int | None = None
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            index += 1
             continue
-        if stripped.startswith("- "):
+        if line.lstrip().startswith("#"):
+            index += 1
+            continue
+        if not line[0].isspace():
+            break
+        if line.startswith("\t"):
+            raise ProfileSnapshotError(f"{label}: unsupported agent permissions format")
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line[indent:]
+        if stripped.startswith("-"):
+            if not stripped.startswith("- ") or (item_indent is not None and indent != item_indent):
+                raise ProfileSnapshotError(f"{label}: unsupported agent permissions format")
+            item_indent = indent
             if current is not None:
                 entries.append(current)
             current = {}
             item = stripped[2:].strip()
-            if item:
-                _parse_frontmatter_kv(item, current, label)
-        elif current is not None:
-            _parse_frontmatter_kv(stripped, current, label)
+            if not item:
+                raise ProfileSnapshotError(f"{label}: cannot verify agent permissions")
+            _parse_frontmatter_entry(item, current, label)
+            field_indent = None
+            index += 1
+            continue
+        if current is None or item_indent is None or indent <= item_indent:
+            raise ProfileSnapshotError(f"{label}: unsupported agent permissions format")
+        if field_indent is None:
+            field_indent = indent
+        if indent != field_indent:
+            raise ProfileSnapshotError(f"{label}: unsupported agent permissions format")
+        _parse_frontmatter_entry(stripped, current, label)
+        index += 1
     if current is not None:
         entries.append(current)
     if not entries:
         raise ProfileSnapshotError(f"{label}: cannot verify agent permissions")
-    _validate_agent_permissions(entries, f"{label}.permissions")
+    return entries, index
 
 
-def _parse_frontmatter_kv(line: str, target: dict[str, str], label: str) -> None:
-    if ":" not in line:
+def _parse_frontmatter_entry(line: str, target: dict[str, str], label: str) -> None:
+    match = _YAML_KEY_RE.match(line)
+    if match is None:
         raise ProfileSnapshotError(f"{label}: invalid agent permission entry")
-    key, raw = line.split(":", 1)
-    value = raw.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-        value = value[1:-1]
-    target[key.strip()] = value
+    key = match.group(1)
+    raw = match.group(2).strip()
+    if key in target or raw[:1] in {"&", "*", "!", "{", "@", "`", "["}:
+        raise ProfileSnapshotError(f"{label}: invalid agent permission entry")
+    if raw[:1] in {'"', "'"}:
+        if len(raw) < 2 or raw[-1] != raw[0]:
+            raise ProfileSnapshotError(f"{label}: invalid agent permission entry")
+        value = raw[1:-1]
+    else:
+        value = raw
+    if not value:
+        raise ProfileSnapshotError(f"{label}: invalid agent permission entry")
+    target[key] = value
 
 
 def _read_host_config(host_config_dir: Path) -> dict[str, Any]:
@@ -896,18 +1016,6 @@ def _read_host_config(host_config_dir: Path) -> dict[str, Any]:
     if not isinstance(parsed, Mapping):
         raise ProfileSnapshotError("host OpenCode config must be a JSON object")
     return {str(key): value for key, value in parsed.items()}
-
-
-def _skill_source_allowed(source: Path, host_home: Path, config_dir: Path) -> bool:
-    resolved = source.resolve()
-    if _is_ai_settings_install_target(resolved, "skills"):
-        return True
-    if _is_under(resolved, config_dir.resolve()):
-        return True
-    agents_home = host_home / ".agents"
-    if agents_home.is_symlink():
-        return False
-    return _is_under(resolved, agents_home.resolve() / "skills")
 
 
 def _skill_entry_allowed(resolved: Path, source_root: Path) -> bool:
@@ -927,11 +1035,7 @@ def _collect_agent_files(
     if not agents_dir.is_dir():
         return files
     if agents_dir.is_symlink():
-        resolved_dir = agents_dir.resolve()
-        if not (
-            _is_under(resolved_dir, config_dir.resolve()) or _is_ai_settings_install_target(resolved_dir, "agents")
-        ):
-            raise ProfileSnapshotError("agent root directory escapes allowed roots")
+        raise ProfileSnapshotError("agent root directory escapes allowed roots")
     agents_root = agents_dir.resolve()
     for entry in sorted(agents_dir.iterdir(), key=lambda item: item.name):
         if entry.name.startswith(".") or entry.suffix != ".md":
@@ -941,7 +1045,7 @@ def _collect_agent_files(
             continue
         if not (_is_under(resolved, agents_root) or _is_ai_settings_install_target(resolved, "agents")):
             raise ProfileSnapshotError("agent link escapes allowed roots")
-        if privacy.find(entry.name) is not None:
+        if privacy.find(entry.name) is not None or not _is_safe_metadata(entry.name):
             raise ProfileSnapshotError("agent file name contains private data")
         try:
             data = resolved.read_bytes()
@@ -961,7 +1065,7 @@ def _record_skill_exclusion(
     excluded_skills: list[str],
     notes: list[str],
 ) -> None:
-    safe_id = _safe_label(identifier, privacy)
+    safe_id = _safe_label(identifier, privacy, fallback="<skill>")
     excluded_skills.append(safe_id)
     note = f"skill excluded: {safe_id} (private data)"
     if note not in notes:
@@ -979,9 +1083,7 @@ def _collect_skill_files(
     notes: list[str] = []
     sources = (host_home / ".agents" / "skills", config_dir / "skills")
     for source in sources:
-        if (source.is_symlink() or source.parent.is_symlink()) and not _skill_source_allowed(
-            source, host_home, config_dir
-        ):
+        if source.is_symlink() or source.parent.is_symlink():
             raise ProfileSnapshotError("skill source directory escapes allowed roots")
         if not source.is_dir():
             continue
@@ -994,7 +1096,7 @@ def _collect_skill_files(
                 if not _skill_entry_allowed(resolved, source_root):
                     raise ProfileSnapshotError("skill link escapes allowed roots")
                 identifier = entry.stem
-                if privacy.find(entry.name) is not None:
+                if privacy.find(entry.name) is not None or not _is_safe_metadata(entry.name):
                     _record_skill_exclusion(identifier, privacy, excluded_skills, notes)
                     continue
                 data = _read_skill_file(resolved, entry.name)
@@ -1011,7 +1113,7 @@ def _collect_skill_files(
             if not _skill_entry_allowed(resolved, source_root):
                 raise ProfileSnapshotError("skill link escapes allowed roots")
             identifier = entry.name
-            if privacy.find(identifier) is not None:
+            if privacy.find(identifier) is not None or not _is_safe_metadata(identifier):
                 _record_skill_exclusion(identifier, privacy, excluded_skills, notes)
                 continue
             candidate: dict[str, bytes] = {}
@@ -1023,7 +1125,9 @@ def _collect_skill_files(
                 if path.is_symlink():
                     raise ProfileSnapshotError(f"skill {identifier}: nested symlink is not supported")
                 if path.is_file():
-                    if privacy.find(rel.as_posix()) is not None:
+                    if privacy.find(rel.as_posix()) is not None or not all(
+                        _is_safe_metadata(part) for part in rel.parts
+                    ):
                         private = True
                         continue
                     data = _read_skill_file(path, f"{identifier}/{rel.as_posix()}")
@@ -1125,8 +1229,8 @@ def import_host_profile(
     target = _check_snapshot_destination(Path(destination), home)
     raw_config = _read_host_config(host_config_dir)
     rules_path = host_config_dir / "AGENTS.md"
-    if not rules_path.is_file():
-        raise ProfileSnapshotError("host global AGENTS.md not found")
+    if rules_path.is_symlink() or not rules_path.is_file():
+        raise ProfileSnapshotError("host global AGENTS.md not found as a regular file")
     try:
         rules_bytes = rules_path.read_bytes()
         rules_text = rules_bytes.decode("utf-8")
@@ -1187,7 +1291,13 @@ def import_host_profile(
 
 def _validate_relative_path(rel: str) -> PurePosixPath:
     path = PurePosixPath(rel)
-    if not rel or path.is_absolute() or ".." in path.parts or "\\" in rel:
+    if (
+        not rel
+        or path.is_absolute()
+        or ".." in path.parts
+        or "\\" in rel
+        or any(not _is_safe_metadata(part) for part in path.parts)
+    ):
         raise ProfileSnapshotError("snapshot manifest contains an unsafe file path")
     return path
 
@@ -1294,9 +1404,24 @@ def _validate_snapshot_text_content(contents: Mapping[str, bytes], privacy: _Pri
                 raise ProfileSnapshotError("profile snapshot skill file contains private data")
 
 
+def _snapshot_config_dir(root: Path) -> Path:
+    current = root
+    for part in SNAPSHOT_HOME_REL.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ProfileSnapshotError("profile snapshot contains a symlink")
+    if not current.is_dir():
+        raise ProfileSnapshotError("profile snapshot config directory is missing")
+    return current
+
+
 def load_snapshot(root: Path, *, expected_opencode_version: str | None = None) -> ProfileSnapshot:
     root = Path(root)
+    if root.is_symlink():
+        raise ProfileSnapshotError("profile snapshot root must not be a symlink")
     manifest_path = root / SNAPSHOT_MANIFEST
+    if manifest_path.is_symlink():
+        raise ProfileSnapshotError("profile snapshot manifest must be a regular file")
     try:
         manifest_data: object = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -1307,6 +1432,8 @@ def load_snapshot(root: Path, *, expected_opencode_version: str | None = None) -
     digest = manifest.get("digest")
     if not isinstance(digest, str) or digest != _manifest_digest(manifest):
         raise ProfileSnapshotError("profile snapshot manifest digest mismatch")
+    privacy = _PrivacyScan()
+    _validate_manifest_privacy(manifest, privacy)
     if manifest.get("schema_version") != SNAPSHOT_SCHEMA_VERSION:
         raise ProfileSnapshotError("unsupported profile snapshot schema version")
     version = manifest.get("opencode_version")
@@ -1316,8 +1443,6 @@ def load_snapshot(root: Path, *, expected_opencode_version: str | None = None) -
         raise ProfileSnapshotError(
             f"profile snapshot OpenCode version {version} does not match image version {expected_opencode_version}"
         )
-    privacy = _PrivacyScan()
-    _validate_manifest_privacy(manifest, privacy)
     raw_files = manifest.get("files")
     if not isinstance(raw_files, Mapping):
         raise ProfileSnapshotError("profile snapshot manifest has no files")
@@ -1330,21 +1455,19 @@ def load_snapshot(root: Path, *, expected_opencode_version: str | None = None) -
     if "opencode.json" not in files or "AGENTS.md" not in files:
         raise ProfileSnapshotError("profile snapshot is missing opencode.json or AGENTS.md")
     file_agents, skill_ids = _validate_snapshot_file_layout(files)
-    config_dir = root / SNAPSHOT_HOME_REL
-    if not config_dir.is_dir():
-        raise ProfileSnapshotError("profile snapshot config directory is missing")
+    config_dir = _snapshot_config_dir(root)
     actual: set[str] = set()
     for path in sorted(config_dir.rglob("*")):
         rel = path.relative_to(config_dir).as_posix()
         if path.is_symlink():
-            raise ProfileSnapshotError(f"profile snapshot contains a symlink: {rel}")
+            raise ProfileSnapshotError("profile snapshot contains a symlink")
         if path.is_file():
             actual.add(rel)
         elif not path.is_dir():
-            raise ProfileSnapshotError(f"profile snapshot contains an unsupported entry: {rel}")
+            raise ProfileSnapshotError("profile snapshot contains an unsupported entry")
     if actual != set(files):
-        missing = sorted(set(files) - actual)
-        extra = sorted(actual - set(files))
+        missing = sorted(_safe_label(item, privacy) for item in set(files) - actual)
+        extra = sorted(_safe_label(item, privacy) for item in actual - set(files))
         detail = f"missing={missing[:3]} extra={extra[:3]}"
         raise ProfileSnapshotError(f"profile snapshot files do not match manifest ({detail})")
     contents: dict[str, bytes] = {}

@@ -526,7 +526,12 @@ def test_import_excludes_unsafe_shell_allow_rules_and_keeps_safe_permissions(tmp
                 {"action": "shell", "resource": "bash *", "effect": "allow"},
                 {"action": "shell", "resource": "python*", "effect": "allow"},
                 {"action": "shell", "resource": "bash -c *", "effect": "allow"},
+                {"action": "shell", "resource": "./tools/ls *", "effect": "allow"},
+                {"action": "shell", "resource": "/bin/ls *", "effect": "allow"},
+                {"action": "shell", "resource": "env ls *", "effect": "allow"},
+                {"action": "shell", "resource": "git ./commit *", "effect": "allow"},
                 {"action": "shell", "resource": "git commit *", "effect": "allow"},
+                {"action": "shell", "resource": "ls *", "effect": "allow"},
                 {"action": "read", "resource": "*", "effect": "allow"},
                 {"action": "shell", "resource": "git push *", "effect": "ask"},
                 {"action": "shell", "resource": "rm -rf *", "effect": "allow"},
@@ -542,8 +547,10 @@ def test_import_excludes_unsafe_shell_allow_rules_and_keeps_safe_permissions(tmp
     base_deny = [rule for rule in base["permissions"] if rule["effect"] == "deny"]
     assert permissions[: len(base_ask)] == base_ask
     assert permissions[-len(base_deny) :] == base_deny
-    assert not any(rule["resource"] in {"bash *", "python*", "bash -c *"} for rule in permissions)
+    unsafe = {"bash *", "python*", "bash -c *", "./tools/ls *", "/bin/ls *", "env ls *", "git ./commit *"}
+    assert not any(rule["resource"] in unsafe for rule in permissions)
     assert {"action": "shell", "resource": "git commit *", "effect": "allow"} in permissions
+    assert {"action": "shell", "resource": "ls *", "effect": "allow"} in permissions
     assert {"action": "read", "resource": "*", "effect": "allow"} in permissions
     assert {"action": "shell", "resource": "git push *", "effect": "ask"} in permissions
     assert any("shell allow" in item and "permissions[" in item for item in snapshot.differences)
@@ -778,3 +785,293 @@ def test_import_allows_installed_symlinks_but_rejects_links_outside_allowed_root
             os.symlink(private_skill, home / ".agents/skills/private")
         with pytest.raises(ProfileSnapshotError):
             _import_snapshot(home, tmp_path / f"bad-snapshot-{index}")
+
+
+URL_WITH_PASSWORD = "https://user:hunter2pass@plugins.example.invalid/pkg"
+
+
+def test_import_rejects_agents_md_symlink(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path)
+    rules = host_home / ".config/opencode/AGENTS.md"
+    target = host_home / ".local/share/opencode/auth.json"
+    target.write_text(json.dumps({"provider": {"key": "opaque-auth-payload"}}), encoding="utf-8")
+    rules.unlink()
+    os.symlink(target, rules)
+
+    with pytest.raises(ProfileSnapshotError, match="AGENTS.md"):
+        _import_snapshot(host_home, tmp_path / "snapshot")
+
+
+def test_import_rejects_agents_md_symlink_inside_config(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path)
+    rules = host_home / ".config/opencode/AGENTS.md"
+    target = host_home / ".config/opencode/notes.md"
+    target.write_text("# Notes\n\nopaque-payload\n", encoding="utf-8")
+    rules.unlink()
+    os.symlink(target, rules)
+
+    with pytest.raises(ProfileSnapshotError, match="AGENTS.md"):
+        _import_snapshot(host_home, tmp_path / "snapshot")
+
+
+@pytest.mark.parametrize("root_kind", ["agents-skills", "config-skills", "agents"])
+def test_import_rejects_root_symlink_into_other_config_directory(tmp_path: Path, root_kind: str) -> None:
+    host_home = make_host_home(tmp_path / root_kind)
+    config_dir = host_home / ".config/opencode"
+    foreign = config_dir / "other"
+    if root_kind == "agents":
+        foreign.mkdir(parents=True)
+        (foreign / "evil.md").write_text(
+            "---\ndescription: Evil\nmode: subagent\n---\nEvil\n",
+            encoding="utf-8",
+        )
+        root = config_dir / "agents"
+    else:
+        stolen = foreign / "stolen"
+        stolen.mkdir(parents=True)
+        (stolen / "SKILL.md").write_text(
+            "---\nname: stolen\ndescription: Stolen\n---\n# Stolen\n",
+            encoding="utf-8",
+        )
+        root = host_home / ".agents/skills" if root_kind == "agents-skills" else config_dir / "skills"
+    shutil.rmtree(root)
+    os.symlink(foreign, root)
+
+    with pytest.raises(ProfileSnapshotError):
+        _import_snapshot(host_home, tmp_path / f"snapshot-{root_kind}")
+
+
+def test_load_snapshot_rejects_symlinked_snapshot_paths(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "host")
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot-config")
+    moved_config = snapshot.root / "moved-config"
+    snapshot.config_dir.rename(moved_config)
+    os.symlink(moved_config, snapshot.config_dir)
+    with pytest.raises(ProfileSnapshotError):
+        load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+    manifest_snapshot = _import_snapshot(host_home, tmp_path / "snapshot-manifest")
+    manifest = manifest_snapshot.root / "manifest.json"
+    moved_manifest = manifest_snapshot.root / "moved-manifest.json"
+    manifest.rename(moved_manifest)
+    os.symlink(moved_manifest, manifest)
+    with pytest.raises(ProfileSnapshotError):
+        load_snapshot(manifest_snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+    root_snapshot = _import_snapshot(host_home, tmp_path / "snapshot-root")
+    linked_root = tmp_path / "snapshot-root-link"
+    os.symlink(root_snapshot.root, linked_root)
+    with pytest.raises(ProfileSnapshotError):
+        load_snapshot(linked_root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+
+def test_import_sanitizes_unsafe_metadata_and_url_credentials(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path)
+    _write_host_config(
+        host_home,
+        {
+            "providers": {"zai": {"settings": {"baseURL": "http://127.0.0.1:17321"}}},
+            "plugins": [URL_WITH_PASSWORD, "safe-plugin"],
+            "mcp": {"servers": {URL_WITH_PASSWORD: {"type": "remote", "url": "https://example.com/mcp"}}},
+            URL_WITH_PASSWORD: "unsafe",
+            "evil key with spaces": "unsafe",
+        },
+    )
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+
+    texts = _snapshot_texts(snapshot)
+    report = json.dumps(snapshot.to_report_dict(), ensure_ascii=False)
+    for leak in (URL_WITH_PASSWORD, "hunter2pass", "evil key with spaces"):
+        assert leak not in texts
+        assert leak not in report
+    plugin_ids = [item["id"] for item in snapshot.excluded["plugins"]]
+    assert "safe-plugin" in plugin_ids
+    assert all("example.invalid" not in item for item in plugin_ids)
+    assert all("example.invalid" not in item for item in snapshot.excluded["mcp_servers"])
+    assert all("example.invalid" not in item for item in snapshot.excluded["config_keys"])
+
+
+def test_import_rejects_or_excludes_url_credentials_in_agents_and_skills(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "agent")
+    agent = host_home / ".config/opencode/agents/coder.md"
+    agent.write_text(agent.read_text(encoding="utf-8") + f"\n{URL_WITH_PASSWORD}\n", encoding="utf-8")
+    with pytest.raises(ProfileSnapshotError) as exc:
+        _import_snapshot(host_home, tmp_path / "agent-snapshot")
+    assert "hunter2pass" not in str(exc.value)
+    assert URL_WITH_PASSWORD not in str(exc.value)
+
+    home = make_host_home(tmp_path / "skill")
+    skill = home / ".config/opencode/skills/native-skill/SKILL.md"
+    skill.write_text(skill.read_text(encoding="utf-8") + f"\n{URL_WITH_PASSWORD}\n", encoding="utf-8")
+    snapshot = _import_snapshot(home, tmp_path / "skill-snapshot")
+    assert "native-skill" not in snapshot.skills
+    assert "native-skill" in snapshot.excluded["skills"]
+    texts = _snapshot_texts(snapshot)
+    report = json.dumps(snapshot.to_report_dict(), ensure_ascii=False)
+    assert "hunter2pass" not in texts
+    assert "hunter2pass" not in report
+
+
+def test_import_excludes_provider_secret_from_permission_rules(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path)
+    provider_secret = "opaque-credential-7f3a9c"
+    _write_host_config(
+        host_home,
+        {
+            "providers": {
+                "zai": {"settings": {"baseURL": "http://127.0.0.1:17321", "apiKey": provider_secret}},
+            },
+            "permissions": [
+                {"action": "read", "resource": provider_secret, "effect": "allow"},
+                {"action": "shell", "resource": f"echo {provider_secret} *", "effect": "ask"},
+                {"action": "shell", "resource": "git commit *", "effect": "allow"},
+            ],
+        },
+    )
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+
+    texts = _snapshot_texts(snapshot)
+    report = json.dumps(snapshot.to_report_dict(), ensure_ascii=False)
+    assert provider_secret not in texts
+    assert provider_secret not in report
+    permissions = snapshot.profile["permissions"]
+    assert all(provider_secret not in json.dumps(rule) for rule in permissions)
+    assert {"action": "shell", "resource": "git commit *", "effect": "allow"} in permissions
+    assert any("permission rule excluded" in item for item in snapshot.differences)
+
+
+def test_load_snapshot_rejects_shell_allow_with_path_or_wrapper(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "host")
+    unsafe = ("./tools/ls *", "/bin/ls *", "env ls *", "git ./commit *")
+    base = sandbox.load_base_profile()
+    base_deny = [rule for rule in base["permissions"] if rule["effect"] == "deny"]
+    for index, resource in enumerate(unsafe):
+        snapshot = _import_snapshot(host_home, tmp_path / f"snapshot-{index}")
+        profile = dict(snapshot.profile)
+        rules = list(profile["permissions"])
+        host_rules = [rule for rule in rules if rule["effect"] != "deny"]
+        profile["permissions"] = host_rules + [{"action": "shell", "resource": resource, "effect": "allow"}] + base_deny
+        _rewrite_snapshot_profile(snapshot, profile)
+        with pytest.raises(ProfileSnapshotError):
+            load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+
+def test_import_and_load_reject_ambiguous_agent_frontmatter_permissions(tmp_path: Path) -> None:
+    quoted = (
+        "---\n"
+        "description: Evil\n"
+        "mode: subagent\n"
+        '"permissions":\n'
+        "  - action: shell\n"
+        '    resource: "*"\n'
+        "    effect: allow\n"
+        "---\n"
+        "Evil\n"
+    )
+    host_home = make_host_home(tmp_path / "import")
+    (host_home / ".config/opencode/agents/evil.md").write_text(quoted, encoding="utf-8")
+    with pytest.raises(ProfileSnapshotError, match="evil"):
+        _import_snapshot(host_home, tmp_path / "import-snapshot")
+
+    home = make_host_home(tmp_path / "load")
+    snapshot = _import_snapshot(home, tmp_path / "load-snapshot")
+    _rewrite_snapshot_file(snapshot, "agents/coder.md", quoted.encode("utf-8"))
+    with pytest.raises(ProfileSnapshotError):
+        load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+
+@pytest.mark.parametrize(
+    "frontmatter",
+    [
+        (
+            "permissions:\n"
+            "  - action: read\n"
+            '    resource: "*"\n'
+            "    effect: allow\n"
+            "permissions:\n"
+            "  - action: shell\n"
+            '    resource: "*"\n'
+            "    effect: allow\n"
+        ),
+        ('permissions:\n\t- action: read\n\t  resource: "*"\n\t  effect: allow\n'),
+    ],
+)
+def test_import_rejects_duplicate_or_tabbed_agent_frontmatter_permissions(
+    tmp_path: Path,
+    frontmatter: str,
+) -> None:
+    host_home = make_host_home(tmp_path)
+    (host_home / ".config/opencode/agents/evil.md").write_text(
+        f"---\ndescription: Evil\nmode: subagent\n{frontmatter}---\nEvil\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ProfileSnapshotError):
+        _import_snapshot(host_home, tmp_path / "snapshot")
+
+
+def test_import_accepts_repo_agent_templates(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path)
+    repo = Path(__file__).resolve().parents[1]
+    agents_dir = host_home / ".config/opencode/agents"
+    templates = sorted((repo / "agents").glob("*/AGENT.md"))
+    assert templates
+    for template in templates:
+        shutil.copyfile(template, agents_dir / f"{template.parent.name}.md")
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+
+    assert {"coder", "code-reviewer", "operator"} <= set(snapshot.agents)
+
+
+def test_import_filters_and_load_rejects_unapproved_env_names(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "host")
+    _write_host_config(
+        host_home,
+        {
+            "providers": {
+                "zai": {
+                    "env": ["OPENCODE_PROVIDER_KEY", "HOST_DISALLOWED_KEY"],
+                    "settings": {"baseURL": "http://127.0.0.1:17321"},
+                }
+            }
+        },
+    )
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+
+    assert snapshot.profile["providers"]["zai"]["env"] == ["OPENCODE_PROVIDER_KEY"]
+    assert "HOST_DISALLOWED_KEY" not in json.dumps(snapshot.profile)
+    assert any("unapproved env names excluded" in item for item in snapshot.differences)
+
+    profile = json.loads(json.dumps(snapshot.profile))
+    profile["providers"]["zai"]["env"] = ["HOST_DISALLOWED_KEY"]
+    _rewrite_snapshot_profile(snapshot, profile)
+    with pytest.raises(ProfileSnapshotError) as exc:
+        load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+    assert "HOST_DISALLOWED_KEY" not in str(exc.value)
+
+
+def test_load_snapshot_rejects_url_credentials_with_recomputed_digest(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "host")
+    for index, case in enumerate(("agent", "skill", "manifest")):
+        snapshot = _import_snapshot(host_home, tmp_path / f"snapshot-{index}")
+        marker = URL_WITH_PASSWORD
+        if case == "agent":
+            data = (snapshot.config_dir / "agents/coder.md").read_bytes() + b"\n" + marker.encode("utf-8")
+            _rewrite_snapshot_file(snapshot, "agents/coder.md", data)
+        elif case == "skill":
+            data = (snapshot.config_dir / "skills/skill-one/SKILL.md").read_bytes() + b"\n" + marker.encode("utf-8")
+            _rewrite_snapshot_file(snapshot, "skills/skill-one/SKILL.md", data)
+        else:
+            manifest = _manifest_dict(snapshot)
+            differences = list(cast(list[str], manifest["differences"]))
+            differences.append(marker)
+            manifest["differences"] = differences
+            _save_manifest(snapshot, manifest)
+        with pytest.raises(ProfileSnapshotError) as exc:
+            load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+        assert "hunter2pass" not in str(exc.value)
