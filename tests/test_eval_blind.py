@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 
 from instruction_evals import blind, sandbox
-from instruction_evals.sandbox_runtime import ContainerResult, RunSpec, build_run_argv
+from instruction_evals.sandbox_runtime import (
+    ContainerResult,
+    ContainerRuntimeError,
+    RunSpec,
+    build_run_argv,
+)
 from tests.test_eval_sandbox import FakeRuntime
 
 
@@ -251,6 +256,8 @@ class _JudgeRuntime(FakeRuntime):
         super().__init__()
         self.measured: list[RunSpec] = []
         self.home_files: list[list[str]] = []
+        self.home_dirs: list[list[str]] = []
+        self.profiles: list[dict[str, object]] = []
 
     def run(self, spec: RunSpec) -> ContainerResult:
         if spec.command[:2] == ("opencode", "--version"):
@@ -258,6 +265,8 @@ class _JudgeRuntime(FakeRuntime):
         self.measured.append(spec)
         home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
         self.home_files.append(sorted(str(path.relative_to(home)) for path in home.rglob("*") if path.is_file()))
+        self.home_dirs.append(sorted(str(path.relative_to(home)) for path in home.rglob("*") if path.is_dir()))
+        self.profiles.append(json.loads((home / ".config/opencode/opencode.json").read_text(encoding="utf-8")))
         text = _content_judge(spec.command[-1])
         stdout = "".join(
             json.dumps(event) + "\n"
@@ -309,6 +318,62 @@ def test_container_judge_isolates_request_from_repo_rules_metadata_and_secrets()
         assert "secret-value-should-not-leak" not in " ".join(spec.env.values())
         assert "record-alpha" not in spec.command[-1]
         assert "rule-version-label" not in spec.command[-1]
+
+
+def test_container_judge_prepares_empty_repo_and_maps_secret_env_to_selected_provider() -> None:
+    pair = _pair()
+    runtime = _JudgeRuntime()
+    secret = "secret-value-should-not-leak"
+    judge = blind.ContainerJudge(
+        model="zai/glm-5.2",
+        secret_env={"OPENCODE_PROVIDER_KEY": secret, "EVAL_PROVIDER_KEY": secret},
+        runtime=runtime,
+    )
+
+    result = blind.review_pair(pair, judge)
+
+    assert result["status"] == "ok"
+    assert len(runtime.profiles) == len(runtime.measured) == 2
+    for dirs, profile in zip(runtime.home_dirs, runtime.profiles, strict=True):
+        assert "repo" in dirs
+        providers = profile.get("providers")
+        assert isinstance(providers, dict)
+        assert providers["zai"] == {"env": ["OPENCODE_PROVIDER_KEY", "EVAL_PROVIDER_KEY"]}
+        assert secret not in json.dumps(profile)
+
+
+class _FailingJudgeRuntime(FakeRuntime):
+    def __init__(self, *, stderr: str = "", error: str | None = None) -> None:
+        super().__init__()
+        self._stderr = stderr
+        self._error = error
+
+    def run(self, spec: RunSpec) -> ContainerResult:
+        if spec.command[:2] == ("opencode", "--version"):
+            return super().run(spec)
+        if self._error is not None:
+            raise ContainerRuntimeError(self._error)
+        return ContainerResult(1, "", self._stderr, 0.01)
+
+
+def test_container_judge_does_not_include_secret_values_in_errors() -> None:
+    secret = "secret-value-should-not-leak"
+    errors = [
+        _FailingJudgeRuntime(stderr=f"provider rejected key {secret}"),
+        _FailingJudgeRuntime(error=f"docker failed: {secret}"),
+    ]
+
+    for runtime in errors:
+        judge = blind.ContainerJudge(
+            model="zai/glm-5.2",
+            secret_env={"OPENCODE_PROVIDER_KEY": secret},
+            runtime=runtime,
+        )
+        with pytest.raises(blind.JudgeError) as excinfo:
+            judge.ask("request")
+
+        assert secret not in str(excinfo.value)
+        assert "***" in str(excinfo.value)
 
 
 def judge_request_swap(pair: blind.BlindPair) -> str:

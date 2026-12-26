@@ -283,10 +283,13 @@ class ContainerJudge(Judge):
                     profile = sandbox.load_base_profile()
                 except sandbox.SandboxError as exc:
                     raise JudgeError(f"judge profile is unavailable: {exc}") from exc
+                _configure_judge_provider(profile, self._selection.provider, self._secret_env)
                 (config_dir / "opencode.json").write_text(
                     json.dumps(profile, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
+                # The image entrypoint chowns /home/node/repo before dropping privileges.
+                (home / "repo").mkdir()
                 spec = RunSpec(
                     image_ref=self._image_ref,
                     mounts=((home, sandbox.CONTAINER_HOME),),
@@ -310,12 +313,42 @@ class ContainerJudge(Judge):
                 try:
                     result = self._runtime.run(spec)
                 except ContainerRuntimeError as exc:
-                    raise JudgeError(f"judge container failed: {exc}") from exc
+                    message = _redact_secrets(f"judge container failed: {exc}", self._secret_env)
+                    raise JudgeError(message) from None
         except OSError as exc:
             raise JudgeError(f"cannot prepare judge home: {exc}") from exc
         if result.returncode != 0:
-            raise JudgeError(f"judge model exited with code {result.returncode}: {_tail(result.stderr)}")
+            stderr = _redact_secrets(result.stderr, self._secret_env)
+            raise JudgeError(f"judge model exited with code {result.returncode}: {_tail(stderr)}")
         return _answer_text(result.stdout)
+
+
+def _configure_judge_provider(
+    profile: dict[str, Any],
+    provider: str,
+    secret_env: Mapping[str, str],
+) -> None:
+    """Bind the selected catalog provider to the allowed secret env names.
+
+    OpenCode reads the credential from these environment variables; only names
+    are written to opencode.json, never values.
+    """
+    names = list(secret_env)
+    if not names:
+        return
+    providers = profile.get("providers")
+    existing = dict(providers) if isinstance(providers, Mapping) else {}
+    provider_config = existing.get(provider)
+    entry = dict(provider_config) if isinstance(provider_config, Mapping) else {}
+    entry["env"] = names
+    existing[provider] = entry
+    profile["providers"] = existing
+
+
+def _redact_secrets(text: str, secret_env: Mapping[str, str]) -> str:
+    for value in sorted((item for item in secret_env.values() if item), key=len, reverse=True):
+        text = text.replace(value, "***")
+    return text
 
 
 def _tail(text: str, limit: int = 2000) -> str:
