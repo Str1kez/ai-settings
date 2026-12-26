@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from instruction_evals import sandbox
-from instruction_evals.profile_snapshot import import_host_profile
+from instruction_evals.profile_snapshot import import_host_profile, loads_jsonc
 from instruction_evals.sandbox_runtime import DockerRuntime
 from tests.helpers import REPO_ROOT
 from tests.test_eval_profile_snapshot import HOST_SECRETS, make_host_home
@@ -85,6 +85,8 @@ def test_real_container_loads_selected_rules_once(tmp_path: Path, real_sandbox: 
 
     assert check.ok, check.reasons
     assert check.reasons == ()
+    assert check.profile.ok
+    assert check.profile.status == "verified"
     assert check.rules_occurrences == 1
     assert check.sources == (sandbox.GLOBAL_RULES_PATH,)
     assert check.probe_exit_code == 0
@@ -92,6 +94,20 @@ def test_real_container_loads_selected_rules_once(tmp_path: Path, real_sandbox: 
     assert check.capture_sha256 is not None
     payload = report.to_dict()
     assert payload["valid"] is True
+    profile_check = payload["profile_check"]
+    assert isinstance(profile_check, dict)
+    assert profile_check["status"] == "verified"
+    assert profile_check["source"] == "base"
+    assert profile_check["uses_stub"] is False
+    assert profile_check["checks"]["fixed_settings"]["status"] == "verified"
+    assert profile_check["checks"]["permissions"]["status"] == "verified"
+    assert profile_check["checks"]["compaction"]["status"] == "not_configured"
+    assert profile_check["checks"]["providers"]["status"] == "not_configured"
+    load_check = payload["load_check"]
+    assert isinstance(load_check, dict)
+    assert load_check["uses_stub"] is True
+    assert load_check["probe_model"] == sandbox.PROBE_MODEL
+    assert load_check["probe_provider"] == sandbox.PROBE_PROVIDER
     image = payload["image"]
     assert isinstance(image, dict)
     assert image["opencode_version"] == sandbox.OPENCODE_VERSION
@@ -127,6 +143,8 @@ def test_real_container_runs_with_imported_profile_snapshot(tmp_path: Path, real
     report = attempt.report()
 
     assert check.ok, check.reasons
+    assert check.profile.ok
+    assert check.profile.status == "verified"
     assert check.rules_occurrences == 1
     assert check.sources == (sandbox.GLOBAL_RULES_PATH,)
     config_dir = attempt.home_dir / ".config/opencode"
@@ -134,17 +152,90 @@ def test_real_container_runs_with_imported_profile_snapshot(tmp_path: Path, real
     assert (config_dir / "skills/skill-one/SKILL.md").is_file()
     assert (config_dir / "skills/skill-two/SKILL.md").is_file()
     payload = report.to_dict()
+    profile_check = payload["profile_check"]
+    assert isinstance(profile_check, dict)
+    assert profile_check["status"] == "verified"
+    assert profile_check["scope"] == "attempt_profile"
+    assert profile_check["source"] == "snapshot"
+    assert profile_check["uses_stub"] is False
+    checks = profile_check["checks"]
+    assert isinstance(checks, dict)
+    for name in (
+        "fixed_settings",
+        "permissions",
+        "compaction",
+        "experimental",
+        "agents",
+        "skills",
+        "model",
+        "providers",
+        "exclusions",
+    ):
+        assert checks[name]["status"] == "verified", (name, checks[name])
+    assert checks["agents"]["checked"] == 3
+    assert checks["skills"]["checked"] == 3
+    assert checks["permissions"]["denied"] >= 6
+    assert checks["exclusions"]["excluded"] > 0
     snapshot_payload = payload["profile_snapshot"]
     assert isinstance(snapshot_payload, dict)
     assert snapshot_payload["snapshot_digest"] == snapshot.digest
     assert snapshot_payload["agents"] == ["coder", "planner"]
     assert snapshot_payload["skills"] == ["native-skill", "skill-one", "skill-two"]
+    assert "rules_sha256" not in snapshot_payload
+    assert snapshot_payload["source_agents_sha256"] == snapshot.manifest["rules_sha256"]
+    assert snapshot_payload["source_agents_sha256"] != rules.sha256
+    assert payload["rules"] == {"version": "B", "sha256": rules.sha256}
     report_json = json.dumps(payload, ensure_ascii=False)
     for secret in HOST_SECRETS:
         assert secret not in report_json
     result = attempt.run((sandbox.EXAMPLE_TASK_COMMAND, sandbox.EXAMPLE_PROMPT))
     assert result.returncode == 0, result.stderr
     assert "EVAL-STUB-OK" in result.stdout
+
+
+def test_real_container_profile_check_honors_denied_skill_and_exclusions(
+    tmp_path: Path, real_sandbox: sandbox.Sandbox
+) -> None:
+    host_home = make_host_home(tmp_path)
+    config_path = host_home / ".config/opencode/opencode.jsonc"
+    config = loads_jsonc(config_path.read_text(encoding="utf-8"))
+    assert isinstance(config, dict)
+    permissions = config.get("permissions")
+    assert isinstance(permissions, list)
+    permissions.append({"action": "skill", "resource": "native-skill", "effect": "deny"})
+    config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    template = _make_repo(tmp_path)
+    rules = sandbox.RulesVersion.from_text("B", "# Global rules\n\n- EVAL-DENY-MARKER: unique-d17e\n")
+    attempt = real_sandbox.prepare(
+        tmp_path / "attempt",
+        rules=rules,
+        repo_template=template,
+        profile_changes=sandbox._stub_profile_changes(),
+        profile_snapshot=snapshot.root,
+    )
+
+    check = attempt.verify_load()
+
+    assert check.ok, check.reasons
+    payload = attempt.report().to_dict()
+    profile_check = payload["profile_check"]
+    assert isinstance(profile_check, dict)
+    assert profile_check["status"] == "verified"
+    checks = profile_check["checks"]
+    assert isinstance(checks, dict)
+    assert checks["skills"]["status"] == "verified"
+    assert checks["skills"]["denied"] == 1
+    assert checks["exclusions"]["status"] == "verified"
+    assert checks["exclusions"]["excluded"] > 0
+    report_json = json.dumps(payload, ensure_ascii=False)
+    for secret in HOST_SECRETS:
+        assert secret not in report_json
 
 
 def test_real_attempts_are_isolated_after_file_and_index_change(tmp_path: Path, real_sandbox: sandbox.Sandbox) -> None:
@@ -328,8 +419,13 @@ def test_cli_example_writes_report_and_returns_zero(tmp_path: Path, real_sandbox
     assert stdout_report == file_report
     assert file_report["valid"] is True
     assert file_report["load_check"]["rules_occurrences"] == 1
+    assert file_report["load_check"]["uses_stub"] is True
+    assert file_report["profile_check"]["status"] == "verified"
+    assert file_report["profile_check"]["uses_stub"] is False
     assert file_report["rules"]["version"] == "A"
     assert file_report["example_task"]["returncode"] == 0
+    assert file_report["example_task"]["stub"] is True
+    assert file_report["example_task"]["model"] == sandbox.PROBE_MODEL
     assert file_report["example_task"]["output"] == "EVAL-STUB-OK"
     assert str(file_report["example_task"]["session_id"]).startswith("ses_")
     assert RULES_TEXT.strip() not in (work_dir / "report.json").read_text(encoding="utf-8")

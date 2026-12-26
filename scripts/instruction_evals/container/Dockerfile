@@ -44,9 +44,10 @@ RUN set -eu; \
 
 COPY entrypoint.sh /usr/local/bin/sandbox-entrypoint
 COPY load_check.sh /usr/local/bin/eval-load-probe
+COPY profile_probe.sh /usr/local/bin/eval-profile-probe
 COPY example_task.sh /usr/local/bin/eval-example-task
 COPY stub_provider.mjs /usr/local/bin/eval-stub-provider.mjs
-RUN chmod +x /usr/local/bin/sandbox-entrypoint /usr/local/bin/eval-load-probe /usr/local/bin/eval-example-task
+RUN chmod +x /usr/local/bin/sandbox-entrypoint /usr/local/bin/eval-load-probe /usr/local/bin/eval-profile-probe /usr/local/bin/eval-example-task
 
 ENV OPENCODE_DISABLE_AUTOUPDATE=1
 ENV HOME=/home/node
