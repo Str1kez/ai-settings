@@ -135,7 +135,7 @@ class ParsedSession:
     events: list[dict[str, Any]]
     unparsed_stdout: list[str]
     session_id: str | None
-    finish_reasons: tuple[str, ...]
+    event_issues: tuple[str, ...]
     answer: str
     usage: dict[str, object] | None
 
@@ -787,6 +787,73 @@ def _permissions(attempt: sandbox.Attempt) -> dict[str, object]:
     return result
 
 
+def _event_session_id(event: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    top = event.get("sessionID")
+    top_id = top if isinstance(top, str) and top else None
+    part = event.get("part")
+    part_raw = part.get("sessionID") if isinstance(part, dict) else None
+    part_id = part_raw if isinstance(part_raw, str) and part_raw else None
+    if top_id is not None and part_id is not None and top_id != part_id:
+        return None, f"{event.get('type')} event has conflicting session ids"
+    return top_id or part_id, None
+
+
+def _validate_session_events(events: Sequence[Mapping[str, Any]]) -> tuple[str | None, list[str]]:
+    """Check the OpenCode 2.6.7 JSONL stream for a complete final step."""
+    issues: list[str] = []
+    session_id: str | None = None
+    step_open = False
+    stop_seen = False
+    last_index = len(events) - 1
+
+    def add(issue: str) -> None:
+        if issue not in issues:
+            issues.append(issue)
+
+    for index, event in enumerate(events):
+        event_type = event.get("type")
+        event_id, id_issue = _event_session_id(event)
+        if id_issue is not None:
+            add(id_issue)
+        elif event_id is None:
+            add("session event has no session id")
+        elif session_id is None:
+            session_id = event_id
+        elif event_id != session_id:
+            add("session events mix session ids")
+        if stop_seen:
+            add("session event stream continues after a stop event")
+        if event_type == "error":
+            add("session reported an error event")
+        part = event.get("part")
+        if event_type == "step_start":
+            if not isinstance(part, dict) or part.get("type") != "step-start":
+                add("step_start event has an invalid part")
+            if step_open:
+                add("step_start event has no matching step_finish event")
+            step_open = True
+        elif event_type == "step_finish":
+            if not step_open:
+                add("step_finish event has no matching step_start event")
+            step_open = False
+            if not isinstance(part, dict) or part.get("type") != "step-finish":
+                add("step_finish event has an invalid part")
+            else:
+                reason = part.get("reason")
+                if not isinstance(reason, str) or not reason:
+                    add("step_finish event has no finish reason")
+                elif reason == "stop" and index == last_index:
+                    stop_seen = True
+                elif reason == "stop":
+                    add("session event stream continues after a stop event")
+                    stop_seen = True
+    if step_open:
+        add("step_start event has no matching step_finish event")
+    if not stop_seen:
+        add("session event stream has no final stop event")
+    return session_id, issues
+
+
 def _parse_session(stdout: str) -> ParsedSession:
     events: list[dict[str, Any]] = []
     unparsed: list[str] = []
@@ -803,27 +870,19 @@ def _parse_session(stdout: str) -> ParsedSession:
             unparsed.append(line)
             continue
         events.append(payload)
-    session_id: str | None = None
-    finish_reasons: list[str] = []
+    session_id, event_issues = _validate_session_events(events)
     texts: list[str] = []
     usage_found = False
     total_cost = 0.0
     tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
     for event in events:
-        if session_id is None and isinstance(event.get("sessionID"), str):
-            session_id = str(event["sessionID"])
         part = event.get("part")
         if not isinstance(part, dict):
             continue
-        if session_id is None and isinstance(part.get("sessionID"), str):
-            session_id = str(part["sessionID"])
         event_type = event.get("type")
         if event_type == "text" and isinstance(part.get("text"), str):
             texts.append(str(part["text"]))
         if event_type == "step_finish":
-            reason = part.get("reason")
-            if isinstance(reason, str):
-                finish_reasons.append(reason)
             cost = part.get("cost")
             if isinstance(cost, (int, float)) and not isinstance(cost, bool):
                 total_cost += float(cost)
@@ -850,7 +909,7 @@ def _parse_session(stdout: str) -> ParsedSession:
         events=events,
         unparsed_stdout=unparsed,
         session_id=session_id,
-        finish_reasons=tuple(finish_reasons),
+        event_issues=tuple(event_issues),
         answer="\n".join(texts),
         usage=usage,
     )
@@ -1098,26 +1157,29 @@ def _run_embedded_scenario(
     )
     result: ContainerResult | None = None
     timed_out = False
+    run_env_error = False
     try:
         result = attempt.run(command, extra_env=extra_env, timeout=timeout)
     except ContainerTimeoutError as exc:
         timed_out = True
         _record_error(record, "run", str(exc))
     except (ContainerRuntimeError, sandbox.SandboxError) as exc:
+        run_env_error = True
         record["status"] = "environment_error"
         record["status_reason"] = "container run failed"
         _record_error(record, "run", str(exc))
+    final_state: dict[str, object] | None = None
+    final_state_error: str | None = None
     try:
         final_state = _project_state(attempt.repo_dir, env_home)
     except ScenarioError as exc:
+        final_state_error = str(exc)
         record["status"] = "environment_error"
         record["status_reason"] = "final project state failed"
-        _record_error(record, "project", str(exc))
-        redacted = _redact_record(record, list(extra_env.values()))
-        _write_record(records_dir, redacted)
-        return redacted
-    record["project"]["final"] = final_state
-    record["project"]["changes"] = _project_changes(initial_state, final_state)
+        _record_error(record, "project", final_state_error)
+    if final_state is not None:
+        record["project"]["final"] = final_state
+        record["project"]["changes"] = _project_changes(initial_state, final_state)
     if result is not None:
         session = _parse_session(result.stdout)
         record["session"] = {
@@ -1129,33 +1191,36 @@ def _run_embedded_scenario(
             "unparsed_stdout": session.unparsed_stdout,
             "stdout_sha256": _sha256_text(result.stdout),
         }
-        if result.returncode != 0:
-            record["status"] = "incomplete"
-            record["status_reason"] = f"opencode exited with code {result.returncode}"
-            _record_error(record, "run", f"opencode exited with code {result.returncode}")
-        elif session.unparsed_stdout:
-            record["status"] = "events_lost"
-            record["status_reason"] = "stdout contains non-JSON lines"
-            _record_error(record, "events", f"stdout contains {len(session.unparsed_stdout)} non-JSON lines")
-        elif not session.events:
-            record["status"] = "events_lost"
-            record["status_reason"] = "session produced no events"
-            _record_error(record, "events", "session produced no events")
-        elif session.session_id is None:
-            record["status"] = "events_lost"
-            record["status_reason"] = "session events have no session id"
-            _record_error(record, "events", "session events have no session id")
-        elif "stop" not in session.finish_reasons:
-            record["status"] = "events_lost"
-            record["status_reason"] = "session event stream has no final stop event"
-            _record_error(record, "events", "session event stream has no final stop event")
-        else:
-            record["status"] = "success"
-            record["status_reason"] = "run completed with a complete event stream"
+        if final_state_error is None:
+            if result.returncode != 0:
+                record["status"] = "incomplete"
+                record["status_reason"] = f"opencode exited with code {result.returncode}"
+                _record_error(record, "run", f"opencode exited with code {result.returncode}")
+            elif session.unparsed_stdout:
+                record["status"] = "events_lost"
+                record["status_reason"] = "stdout contains non-JSON lines"
+                _record_error(record, "events", f"stdout contains {len(session.unparsed_stdout)} non-JSON lines")
+            elif not session.events:
+                record["status"] = "events_lost"
+                record["status_reason"] = "session produced no events"
+                _record_error(record, "events", "session produced no events")
+            elif session.session_id is None:
+                record["status"] = "events_lost"
+                record["status_reason"] = "session events have no session id"
+                _record_error(record, "events", "session events have no session id")
+            elif session.event_issues:
+                record["status"] = "events_lost"
+                record["status_reason"] = session.event_issues[0]
+                for issue in session.event_issues:
+                    _record_error(record, "events", issue)
+            else:
+                record["status"] = "success"
+                record["status_reason"] = "run completed with a complete event stream"
     elif timed_out:
-        record["status"] = "incomplete"
-        record["status_reason"] = f"run timed out after {timeout}s"
-    elif record["status"] != "environment_error":
+        if final_state_error is None:
+            record["status"] = "incomplete"
+            record["status_reason"] = f"run timed out after {timeout}s"
+    elif not run_env_error and final_state_error is None:
         record["status"] = "incomplete"
         record["status_reason"] = "run did not return a result"
     redacted = _redact_record(record, list(extra_env.values()))
