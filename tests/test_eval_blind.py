@@ -1,0 +1,328 @@
+import json
+import random
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+import pytest
+
+from instruction_evals import blind, sandbox
+from instruction_evals.sandbox_runtime import ContainerResult, RunSpec, build_run_argv
+from tests.test_eval_sandbox import FakeRuntime
+
+
+def _record(
+    record_id: str,
+    answer: str,
+    *,
+    attempt_id: str = "attempt-1",
+    status: str = "success",
+    scenario_id: str = "pair-task",
+    prompt: str = "Do the task.",
+) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "record_id": record_id,
+        "status": status,
+        "scenario": {"id": scenario_id, "prompt": prompt},
+        "attempt": {"attempt_id": attempt_id},
+        "session": {"answer": answer},
+        "run": {"model": {"selector": "provider/model-a#low"}},
+        "inputs": {"versions": {"rules": {"version": "rule-version-label"}}},
+    }
+
+
+def _judgement(verdicts: Mapping[str, tuple[str, str]]) -> str:
+    return json.dumps(
+        {
+            "criteria": [
+                {"id": criterion.id, "verdict": verdicts[criterion.id][0], "rationale": verdicts[criterion.id][1]}
+                for criterion in blind.RUBRIC
+            ]
+        }
+    )
+
+
+def _all(verdict: str) -> dict[str, tuple[str, str]]:
+    return {criterion.id: (verdict, f"because {verdict}") for criterion in blind.RUBRIC}
+
+
+def _content_judge(request: str) -> str:
+    alpha_first = request.index("ALPHA_ANSWER") < request.index("BETA_ANSWER")
+    verdict = "response_1" if alpha_first else "response_2"
+    return _judgement({criterion.id: (verdict, "alpha is better") for criterion in blind.RUBRIC})
+
+
+class FakeJudge(blind.Judge):
+    def __init__(self, respond: Callable[[str], str], *, model: str = "judge/model-v1") -> None:
+        self._respond = respond
+        self.requests: list[str] = []
+        self._info = blind.JudgeInfo(model=model, opencode_version="fake-version", image="fake-image")
+
+    @property
+    def info(self) -> blind.JudgeInfo:
+        return self._info
+
+    def ask(self, request: str) -> str:
+        self.requests.append(request)
+        return self._respond(request)
+
+
+def _pair() -> blind.BlindPair:
+    return blind.build_pair(
+        _record("record-alpha", "ALPHA_ANSWER", attempt_id="att-alpha"),
+        _record("record-beta", "BETA_ANSWER", attempt_id="att-beta"),
+        rng=random.Random(0),
+    )
+
+
+def test_pair_request_is_anonymized_and_order_is_random() -> None:
+    record_a = _record("record-alpha", "ALPHA_ANSWER", attempt_id="att-alpha")
+    record_b = _record("record-beta", "BETA_ANSWER", attempt_id="att-beta")
+
+    pair = blind.build_pair(record_a, record_b, rng=random.Random(0))
+
+    request = pair.request
+    for expected in ("Do the task.", "ALPHA_ANSWER", "BETA_ANSWER", *(criterion.id for criterion in blind.RUBRIC)):
+        assert expected in request
+    for forbidden in (
+        "record-alpha",
+        "record-beta",
+        "att-alpha",
+        "att-beta",
+        "provider/model-a",
+        "rule-version-label",
+        "pair-task",
+    ):
+        assert forbidden not in request
+    assert sorted(pair.order) == [0, 1]
+    first_answer = pair.records[pair.order[0]].answer
+    second_answer = pair.records[pair.order[1]].answer
+    assert request.index(first_answer) < request.index(second_answer)
+    orders = {blind.build_pair(record_a, record_b, rng=random.Random(seed)).order for seed in range(10)}
+    assert orders == {(0, 1), (1, 0)}
+
+
+def test_pair_requires_the_same_scenario() -> None:
+    with pytest.raises(blind.BlindError, match="same scenario"):
+        blind.build_pair(_record("record-a", "A"), _record("record-b", "B", scenario_id="other-task"))
+
+
+def test_review_links_verdicts_to_attempts_and_swap_agrees() -> None:
+    pair = _pair()
+    judge = FakeJudge(_content_judge)
+
+    result = blind.review_pair(pair, judge)
+
+    assert len(judge.requests) == 2
+    assert judge.requests[0] == pair.request
+    alpha_first = pair.records[pair.order[0]].answer == "ALPHA_ANSWER"
+    swapped = judge.requests[1]
+    assert (swapped.index("ALPHA_ANSWER") < swapped.index("BETA_ANSWER")) != alpha_first
+    assert result["status"] == "ok"
+    assert result["rubric_version"] == blind.RUBRIC_VERSION
+    assert result["judge"]["model"] == "judge/model-v1"
+    assert result["sides"]["a"]["record_id"] == "record-alpha"
+    assert result["sides"]["a"]["attempt_id"] == "att-alpha"
+    assert result["sides"]["b"]["record_id"] == "record-beta"
+    assert result["sides"]["b"]["attempt_id"] == "att-beta"
+    assert [entry["verdict"] for entry in result["criteria"]] == ["a", "a", "a"]
+    assert all(entry["rationale"] == "alpha is better" for entry in result["criteria"])
+    assert result["control_swap"]["performed"] is True
+    assert result["control_swap"]["consistent"] is True
+    assert result["manual_review"] == []
+    assert result["errors"] == []
+
+
+def test_control_swap_mismatch_is_disputed() -> None:
+    pair = _pair()
+    judge = FakeJudge(lambda _request: _judgement(_all("response_1")))
+
+    result = blind.review_pair(pair, judge)
+
+    assert result["status"] == "disputed"
+    assert result["errors"] == []
+    assert result["control_swap"]["consistent"] is False
+    first_side = "a" if pair.order[0] == 0 else "b"
+    second_side = "b" if first_side == "a" else "a"
+    assert {entry["verdict"] for entry in result["criteria"]} == {first_side}
+    assert set(result["control_swap"]["verdicts"].values()) == {second_side}
+    reasons = [entry["reason"] for entry in result["manual_review"]]
+    assert reasons.count("control_swap_mismatch") == len(blind.RUBRIC)
+
+
+def test_judge_error_is_error_not_tie() -> None:
+    pair = _pair()
+
+    def fail(_request: str) -> str:
+        raise blind.JudgeError("provider unavailable")
+
+    result = blind.review_pair(pair, FakeJudge(fail))
+
+    assert result["status"] == "error"
+    assert result["criteria"] == []
+    assert result["manual_review"] == [{"criterion": None, "reason": "judge_error"}]
+    assert result["errors"][0]["stage"] == "judge"
+    assert "provider unavailable" in result["errors"][0]["message"]
+    assert result["control_swap"]["performed"] is False
+
+
+def test_malformed_judge_output_is_error() -> None:
+    pair = _pair()
+
+    result = blind.review_pair(pair, FakeJudge(lambda _request: "not a JSON judgement"))
+
+    assert result["status"] == "error"
+    assert result["errors"][0]["stage"] == "judge"
+    assert result["manual_review"][0]["reason"] == "judge_error"
+
+
+def test_control_swap_judge_error_is_error_not_tie() -> None:
+    pair = _pair()
+    calls: list[str] = []
+
+    def respond(request: str) -> str:
+        calls.append(request)
+        if len(calls) == 1:
+            return _judgement(_all("response_1"))
+        raise blind.JudgeError("swap failed")
+
+    result = blind.review_pair(pair, FakeJudge(respond))
+
+    assert result["status"] == "error"
+    assert result["errors"][0]["stage"] == "control_swap"
+    assert len(result["criteria"]) == len(blind.RUBRIC)
+    assert result["manual_review"] == [{"criterion": None, "reason": "judge_error"}]
+
+
+def test_tie_and_insufficient_data_are_distinct_manual_review_outcomes() -> None:
+    pair = _pair()
+    verdicts = {
+        blind.RUBRIC[0].id: ("tie", "equal"),
+        blind.RUBRIC[1].id: ("insufficient_data", "no evidence"),
+        blind.RUBRIC[2].id: ("tie", "equal"),
+    }
+
+    result = blind.review_pair(pair, FakeJudge(lambda _request: _judgement(verdicts)))
+
+    assert result["status"] == "insufficient_data"
+    criteria = {entry["id"]: entry for entry in result["criteria"]}
+    assert criteria[blind.RUBRIC[0].id] == {"id": blind.RUBRIC[0].id, "verdict": "tie", "rationale": "equal"}
+    assert criteria[blind.RUBRIC[1].id] == {
+        "id": blind.RUBRIC[1].id,
+        "verdict": "insufficient_data",
+        "rationale": "no evidence",
+    }
+    reasons = [(entry["criterion"], entry["reason"]) for entry in result["manual_review"]]
+    assert (blind.RUBRIC[0].id, "tie") in reasons
+    assert (blind.RUBRIC[1].id, "insufficient_data") in reasons
+    assert result["errors"] == []
+    assert result["control_swap"]["consistent"] is True
+
+
+def test_tie_only_review_has_tie_status() -> None:
+    pair = _pair()
+
+    result = blind.review_pair(pair, FakeJudge(lambda _request: _judgement(_all("tie"))))
+
+    assert result["status"] == "tie"
+    assert all(entry["verdict"] == "tie" for entry in result["criteria"])
+    assert len(result["manual_review"]) == len(blind.RUBRIC)
+
+
+def test_failed_record_is_insufficient_data_without_judge_call() -> None:
+    pair = blind.build_pair(
+        _record("record-alpha", "ALPHA_ANSWER", attempt_id="att-alpha"),
+        _record("record-beta", "", attempt_id="att-beta", status="incomplete"),
+    )
+    judge = FakeJudge(lambda _request: _judgement(_all("tie")))
+
+    result = blind.review_pair(pair, judge)
+
+    assert judge.requests == []
+    assert result["status"] == "insufficient_data"
+    assert all(entry["verdict"] == "insufficient_data" for entry in result["criteria"])
+    assert result["manual_review"][0]["reason"] == "unusable_record"
+    assert result["manual_review"][0]["side"] == "b"
+    assert result["errors"] == []
+
+
+class _JudgeRuntime(FakeRuntime):
+    def __init__(self) -> None:
+        super().__init__()
+        self.measured: list[RunSpec] = []
+        self.home_files: list[list[str]] = []
+
+    def run(self, spec: RunSpec) -> ContainerResult:
+        if spec.command[:2] == ("opencode", "--version"):
+            return super().run(spec)
+        self.measured.append(spec)
+        home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
+        self.home_files.append(sorted(str(path.relative_to(home)) for path in home.rglob("*") if path.is_file()))
+        text = _content_judge(spec.command[-1])
+        stdout = "".join(
+            json.dumps(event) + "\n"
+            for event in (
+                {"type": "step_start", "sessionID": "ses_judge"},
+                {"type": "text", "sessionID": "ses_judge", "part": {"type": "text", "text": text}},
+                {"type": "step_finish", "sessionID": "ses_judge", "part": {"type": "step-finish", "reason": "stop"}},
+            )
+        )
+        return ContainerResult(0, stdout, "", 0.01)
+
+
+def test_container_judge_isolates_request_from_repo_rules_metadata_and_secrets() -> None:
+    pair = _pair()
+    runtime = _JudgeRuntime()
+    judge = blind.ContainerJudge(
+        model="judge-provider/judge-model#high",
+        secret_env={"OPENCODE_PROVIDER_KEY": "secret-value-should-not-leak"},
+        runtime=runtime,
+    )
+
+    result = blind.review_pair(pair, judge)
+
+    assert result["status"] == "ok"
+    assert result["judge"]["model"] == "judge-provider/judge-model#high"
+    assert result["judge"]["opencode_version"] == sandbox.OPENCODE_VERSION
+    assert result["judge"]["image"] == sandbox.IMAGE_REF
+    assert len(runtime.measured) == 2
+    for spec, files in zip(runtime.measured, runtime.home_files, strict=True):
+        assert spec.command[:8] == (
+            "opencode",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--model",
+            "judge-provider/judge-model#high",
+            "--",
+        )
+        assert spec.command[-1] == pair.request or spec.command[-1] == judge_request_swap(pair)
+        assert len(spec.mounts) == 1
+        assert spec.mounts[0][1] == sandbox.CONTAINER_HOME
+        assert files == [".config/opencode/opencode.json"]
+        assert spec.workdir == sandbox.CONTAINER_HOME
+        assert spec.env == sandbox.BASE_ENV
+        assert spec.secret_env == {"OPENCODE_PROVIDER_KEY": "secret-value-should-not-leak"}
+        argv = build_run_argv(spec)
+        assert "secret-value-should-not-leak" not in " ".join(argv)
+        assert "secret-value-should-not-leak" not in " ".join(spec.env.values())
+        assert "record-alpha" not in spec.command[-1]
+        assert "rule-version-label" not in spec.command[-1]
+
+
+def judge_request_swap(pair: blind.BlindPair) -> str:
+    return pair.swapped().request
+
+
+def test_container_judge_rejects_disallowed_secret_env() -> None:
+    with pytest.raises(blind.BlindError, match="secret env"):
+        blind.ContainerJudge(model="judge-provider/model", secret_env={"HOME": "x"}, runtime=_JudgeRuntime())
+
+
+def test_load_record_rejects_unsupported_schema(tmp_path: Path) -> None:
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps({"schema_version": 2}), encoding="utf-8")
+
+    with pytest.raises(blind.BlindError, match="schema_version"):
+        blind.load_record(path)
