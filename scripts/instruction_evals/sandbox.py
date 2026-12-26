@@ -169,6 +169,7 @@ class SettingCheck:
     reasons: tuple[str, ...] = ()
     checked: int = 0
     denied: int = 0
+    hidden: int = 0
     excluded: int = 0
 
     @property
@@ -183,6 +184,8 @@ class SettingCheck:
             payload["checked"] = self.checked
         if self.denied:
             payload["denied"] = self.denied
+        if self.hidden:
+            payload["hidden"] = self.hidden
         if self.excluded:
             payload["excluded"] = self.excluded
         return payload
@@ -482,11 +485,121 @@ def _find_forbidden_keys(value: object, path: str = "") -> list[str]:
     return found
 
 
+class _FrontmatterError(SandboxError, ValueError):
+    """Frontmatter scalar uses syntax outside the supported YAML subset."""
+
+
+@dataclass(frozen=True)
+class _ExpectedSkill:
+    description: str = ""
+    hidden: bool = False
+    error: str | None = None
+
+
+_YAML_DOUBLE_QUOTED_ESCAPES = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\u0085",
+    "_": "\u00a0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+_YAML_HEX_ESCAPE_LENGTHS = {"x": 2, "u": 4, "U": 8}
+
+
+def _decode_double_quoted_scalar(raw: str) -> str:
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        raise _FrontmatterError("unterminated double-quoted value")
+    chars: list[str] = []
+    index = 1
+    end = len(raw) - 1
+    while index < end:
+        char = raw[index]
+        if char == '"':
+            raise _FrontmatterError("unexpected quote in double-quoted value")
+        if char != "\\":
+            chars.append(char)
+            index += 1
+            continue
+        index += 1
+        if index >= end:
+            raise _FrontmatterError("unterminated escape in double-quoted value")
+        escape = raw[index]
+        if escape in _YAML_DOUBLE_QUOTED_ESCAPES:
+            chars.append(_YAML_DOUBLE_QUOTED_ESCAPES[escape])
+            index += 1
+            continue
+        width = _YAML_HEX_ESCAPE_LENGTHS.get(escape)
+        if width is None:
+            raise _FrontmatterError("unsupported escape sequence")
+        digits = raw[index + 1 : index + 1 + width]
+        if len(digits) != width or any(digit not in "0123456789abcdefABCDEF" for digit in digits):
+            raise _FrontmatterError("invalid hexadecimal escape sequence")
+        codepoint = int(digits, 16)
+        index += 1 + width
+        if escape == "u" and 0xD800 <= codepoint <= 0xDBFF:
+            if raw[index : index + 2] != "\\u":
+                raise _FrontmatterError("unpaired surrogate in escape sequence")
+            low_digits = raw[index + 2 : index + 6]
+            if len(low_digits) != 4 or any(digit not in "0123456789abcdefABCDEF" for digit in low_digits):
+                raise _FrontmatterError("invalid surrogate escape sequence")
+            low = int(low_digits, 16)
+            if not 0xDC00 <= low <= 0xDFFF:
+                raise _FrontmatterError("invalid surrogate escape sequence")
+            codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00)
+            index += 6
+        elif 0xD800 <= codepoint <= 0xDFFF:
+            raise _FrontmatterError("unpaired surrogate in escape sequence")
+        if codepoint > 0x10FFFF:
+            raise _FrontmatterError("invalid Unicode escape sequence")
+        chars.append(chr(codepoint))
+    return "".join(chars)
+
+
+def _decode_single_quoted_scalar(raw: str) -> str:
+    if len(raw) < 2 or raw[0] != "'" or raw[-1] != "'":
+        raise _FrontmatterError("unterminated single-quoted value")
+    inner = raw[1:-1]
+    chars: list[str] = []
+    index = 0
+    while index < len(inner):
+        char = inner[index]
+        if char == "'":
+            if index + 1 >= len(inner) or inner[index + 1] != "'":
+                raise _FrontmatterError("unexpected quote in single-quoted value")
+            chars.append("'")
+            index += 2
+            continue
+        chars.append(char)
+        index += 1
+    return "".join(chars)
+
+
 def _unquote_frontmatter_value(value: str) -> str:
     value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-        return value[1:-1]
+    if value.startswith('"'):
+        return _decode_double_quoted_scalar(value)
+    if value.startswith("'"):
+        return _decode_single_quoted_scalar(value)
     return value
+
+
+def _parse_yaml_boolean(value: str, key: str) -> str:
+    value = value.strip()
+    if value in {"true", "false"}:
+        return value
+    raise _FrontmatterError(f"unsupported {key} value")
 
 
 def _split_frontmatter(text: str) -> tuple[list[str], str]:
@@ -563,6 +676,8 @@ def _parse_skill_frontmatter(path: Path) -> dict[str, str]:
         key = key.strip()
         if key in {"name", "description"}:
             metadata[key] = _unquote_frontmatter_value(raw_value)
+        elif key == "disable-model-invocation":
+            metadata[key] = _parse_yaml_boolean(raw_value, key)
     return metadata
 
 
@@ -588,11 +703,13 @@ def _expected_agents(config_dir: Path, profile: Mapping[str, Any]) -> dict[str, 
                 expected[path.stem] = _parse_markdown_agent_file(path)
             except OSError:
                 continue
+            except _FrontmatterError as exc:
+                expected[path.stem] = {"permissions": [], "frontmatter_error": str(exc)}
     return expected
 
 
-def _expected_skills(config_dir: Path) -> dict[str, str]:
-    skills: dict[str, str] = {}
+def _expected_skills(config_dir: Path) -> dict[str, _ExpectedSkill]:
+    skills: dict[str, _ExpectedSkill] = {}
     root = config_dir / "skills"
     if not root.is_dir():
         return skills
@@ -600,16 +717,25 @@ def _expected_skills(config_dir: Path) -> dict[str, str]:
         if entry.name.startswith(".") or entry.name == "node_modules":
             continue
         if entry.is_file() and entry.suffix == ".md":
-            metadata = _parse_skill_frontmatter(entry)
-            skill_id = metadata.get("name") or entry.stem
-            skills[skill_id] = metadata.get("description", "")
+            path = entry
+            fallback_id = entry.stem
         elif entry.is_dir():
-            skill_file = entry / "SKILL.md"
-            if not skill_file.is_file():
+            path = entry / "SKILL.md"
+            if not path.is_file():
                 continue
-            metadata = _parse_skill_frontmatter(skill_file)
-            skill_id = metadata.get("name") or entry.name
-            skills[skill_id] = metadata.get("description", "")
+            fallback_id = entry.name
+        else:
+            continue
+        try:
+            metadata = _parse_skill_frontmatter(path)
+        except _FrontmatterError as exc:
+            skills[fallback_id] = _ExpectedSkill(error=str(exc))
+            continue
+        skill_id = metadata.get("name") or fallback_id
+        skills[skill_id] = _ExpectedSkill(
+            description=metadata.get("description", ""),
+            hidden=metadata.get("disable-model-invocation") == "true",
+        )
     return skills
 
 
@@ -1128,7 +1254,7 @@ class Attempt:
         expected_agents = _expected_agents(config_dir, self.profile)
         expected_skills = _expected_skills(config_dir)
         if not expected_skills and self.snapshot is not None:
-            expected_skills = {name: "" for name in self.snapshot.skills}
+            expected_skills = {name: _ExpectedSkill() for name in self.snapshot.skills}
         checks: dict[str, SettingCheck] = {}
 
         fixed_reasons: list[str] = []
@@ -1273,6 +1399,10 @@ class Attempt:
         checked = 0
         for agent_id, expected in sorted(expected_agents.items()):
             checked += 1
+            error = expected.get("frontmatter_error")
+            if isinstance(error, str):
+                reasons.append(f"agent '{agent_id}' frontmatter is unsupported: {error}")
+                continue
             actual = debug_agents.get(agent_id)
             if actual is None:
                 reasons.append(f"agent '{agent_id}' was not loaded")
@@ -1303,7 +1433,7 @@ class Attempt:
     def _check_skills(
         self,
         agents_data: Sequence[object],
-        expected_skills: Mapping[str, str],
+        expected_skills: Mapping[str, _ExpectedSkill],
         capture_payload: object | None,
     ) -> SettingCheck:
         if not expected_skills:
@@ -1324,6 +1454,11 @@ class Attempt:
         denied_skills = sorted(
             skill_id for skill_id in expected_skills if _skill_effect(build_permissions, skill_id) == "deny"
         )
+        denied_set = set(denied_skills)
+        hidden_skills = sorted(
+            skill_id for skill_id, skill in expected_skills.items() if skill.hidden and skill_id not in denied_set
+        )
+        hidden_set = set(hidden_skills)
         reasons: list[str] = []
         if capture_payload is None:
             reasons.append("request capture is unavailable for skill verification")
@@ -1333,11 +1468,16 @@ class Attempt:
             found, available = _capture_available_skills(capture_payload)
             if not found:
                 reasons.append("runtime request did not advertise available skills")
-        denied_set = set(denied_skills)
         for skill_id in sorted(expected_skills):
-            if skill_id in denied_set:
+            skill = expected_skills[skill_id]
+            if skill.error is not None:
+                reasons.append(f"skill '{skill_id}' frontmatter is unsupported: {skill.error}")
+            elif skill_id in denied_set:
                 if skill_id in available:
                     reasons.append(f"denied skill '{skill_id}' is still available")
+            elif skill_id in hidden_set:
+                if skill_id in available:
+                    reasons.append(f"hidden skill '{skill_id}' is still available")
             elif skill_id not in available:
                 reasons.append(f"skill '{skill_id}' was not loaded")
         return SettingCheck(
@@ -1345,6 +1485,7 @@ class Attempt:
             reasons=tuple(reasons),
             checked=len(expected_skills),
             denied=len(denied_skills),
+            hidden=len(hidden_skills),
         )
 
     def _check_providers(self, config_info: Mapping[str, Any], models_text: str) -> SettingCheck:

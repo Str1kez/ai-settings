@@ -136,7 +136,10 @@ def _fake_debug_agents(config_dir: Path, profile: Mapping[str, object]) -> list[
         for path in sorted(agents_dir.iterdir(), key=lambda item: item.name):
             if path.name.startswith(".") or path.suffix != ".md" or not path.is_file():
                 continue
-            parsed = sandbox._parse_markdown_agent_file(path)
+            try:
+                parsed = sandbox._parse_markdown_agent_file(path)
+            except ValueError:
+                continue
             entry = {
                 "id": path.stem,
                 "name": path.stem,
@@ -152,6 +155,18 @@ def _fake_debug_agents(config_dir: Path, profile: Mapping[str, object]) -> list[
     return agents
 
 
+def _fake_skill_hidden(path: Path) -> bool:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if line.strip() == "disable-model-invocation: true":
+            return True
+    return False
+
+
 def _fake_skill_entries(config_dir: Path) -> list[tuple[str, str, str]]:
     entries: list[tuple[str, str, str]] = []
     root = config_dir / "skills"
@@ -160,14 +175,24 @@ def _fake_skill_entries(config_dir: Path) -> list[tuple[str, str, str]]:
     for entry in sorted(root.iterdir(), key=lambda item: item.name):
         if entry.name.startswith(".") or entry.name == "node_modules":
             continue
+        path: Path | None = None
+        fallback_id = ""
         if entry.is_file() and entry.suffix == ".md":
-            metadata = sandbox._parse_skill_frontmatter(entry)
-            skill_id = metadata.get("name") or entry.stem
-            entries.append((skill_id, metadata.get("name", skill_id), metadata.get("description", "")))
+            path = entry
+            fallback_id = entry.stem
         elif entry.is_dir() and (entry / "SKILL.md").is_file():
-            metadata = sandbox._parse_skill_frontmatter(entry / "SKILL.md")
-            skill_id = metadata.get("name") or entry.name
-            entries.append((skill_id, metadata.get("name", skill_id), metadata.get("description", "")))
+            path = entry / "SKILL.md"
+            fallback_id = entry.name
+        if path is None:
+            continue
+        try:
+            metadata = sandbox._parse_skill_frontmatter(path)
+        except ValueError:
+            continue
+        if _fake_skill_hidden(path):
+            continue
+        skill_id = metadata.get("name") or fallback_id
+        entries.append((skill_id, metadata.get("name", skill_id), metadata.get("description", "")))
     return entries
 
 
@@ -1065,3 +1090,294 @@ def test_profile_check_does_not_claim_verified_without_runtime_evidence(tmp_path
     assert profile_check["status"] == "unverified"
     assert profile_check["uses_stub"] is False
     assert any("profile probe" in reason for reason in check.reasons)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('"line1\\nline2"', "line1\nline2"),
+        ('"say \\"hi\\""', 'say "hi"'),
+        (r'"tab\tbackslash\\unicode\u00e9emoji\uD83D\uDE00"', "tab\tbackslash\\unicode\u00e9emoji\U0001f600"),
+        ("'single '' quoted'", "single ' quoted"),
+    ],
+)
+def test_unquote_frontmatter_value_decodes_supported_yaml_scalars(raw: str, expected: str) -> None:
+    assert sandbox._unquote_frontmatter_value(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '"bad \\q escape"',
+        '"unterminated',
+        '"foo" bar',
+        "'open",
+        "'stray ' quote'",
+    ],
+)
+def test_unquote_frontmatter_value_fails_closed_on_unsupported_yaml(raw: str) -> None:
+    with pytest.raises(ValueError):
+        sandbox._unquote_frontmatter_value(raw)
+
+
+def test_parse_markdown_agent_file_decodes_quoted_description(tmp_path: Path) -> None:
+    path = tmp_path / "agent.md"
+    path.write_text(
+        '---\ndescription: "line1\\nline2 \\"quoted\\""\nmode: subagent\n---\nBody\n',
+        encoding="utf-8",
+    )
+
+    parsed = sandbox._parse_markdown_agent_file(path)
+
+    assert parsed["description"] == 'line1\nline2 "quoted"'
+    assert parsed["mode"] == "subagent"
+
+
+class _DecodedAgentDescriptionRuntime(FakeRuntime):
+    description = 'line1\nline2 "quoted" \\ tab\t done'
+
+    def _profile_probe_agents(self, config_dir: Path, profile: Mapping[str, object]) -> list[dict[str, object]]:
+        agents = super()._profile_probe_agents(config_dir, profile)
+        for agent in agents:
+            if agent.get("id") == "coder":
+                agent["description"] = self.description
+        return agents
+
+
+def test_profile_check_matches_agent_description_with_yaml_escapes(tmp_path: Path) -> None:
+    from instruction_evals.profile_snapshot import import_host_profile
+    from tests.test_eval_profile_snapshot import make_host_home
+
+    host_home = make_host_home(tmp_path)
+    agent_path = host_home / ".config/opencode/agents/coder.md"
+    text = agent_path.read_text(encoding="utf-8")
+    raw_description = r'"line1\nline2 \"quoted\" \\ tab\t done"'
+    agent_path.write_text(
+        text.replace('description: "Coder agent"', f"description: {raw_description}"),
+        encoding="utf-8",
+    )
+    profile_snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    attempt = sandbox.Sandbox(_DecodedAgentDescriptionRuntime()).prepare(
+        tmp_path / "attempt",
+        rules=_rules(),
+        repo_template=_make_repo(tmp_path),
+        profile_snapshot=profile_snapshot.root,
+    )
+
+    check = attempt.verify_load()
+
+    assert check.ok, check.reasons
+    assert check.profile is not None
+    assert check.profile.checks["agents"].status == "verified"
+
+
+class _MismatchedAgentDescriptionRuntime(FakeRuntime):
+    def _profile_probe_agents(self, config_dir: Path, profile: Mapping[str, object]) -> list[dict[str, object]]:
+        agents = super()._profile_probe_agents(config_dir, profile)
+        for agent in agents:
+            if agent.get("id") == "coder":
+                agent["description"] = "Changed coder description"
+        return agents
+
+
+def test_profile_check_rejects_changed_agent_description(tmp_path: Path) -> None:
+    from instruction_evals.profile_snapshot import import_host_profile
+    from tests.test_eval_profile_snapshot import make_host_home
+
+    host_home = make_host_home(tmp_path)
+    profile_snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    attempt = sandbox.Sandbox(_MismatchedAgentDescriptionRuntime()).prepare(
+        tmp_path / "attempt",
+        rules=_rules(),
+        repo_template=_make_repo(tmp_path),
+        profile_snapshot=profile_snapshot.root,
+    )
+
+    check = attempt.verify_load()
+
+    assert not check.ok
+    assert check.profile is not None
+    assert check.profile.checks["agents"].status == "mismatch"
+    assert any("description differs" in reason for reason in check.reasons)
+
+
+def test_profile_check_fails_closed_on_unsupported_agent_yaml_escape(tmp_path: Path) -> None:
+    from instruction_evals.profile_snapshot import import_host_profile
+    from tests.test_eval_profile_snapshot import make_host_home
+
+    host_home = make_host_home(tmp_path)
+    agent_path = host_home / ".config/opencode/agents/coder.md"
+    text = agent_path.read_text(encoding="utf-8")
+    agent_path.write_text(
+        text.replace('description: "Coder agent"', r'description: "bad \q escape"'),
+        encoding="utf-8",
+    )
+    profile_snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    attempt = sandbox.Sandbox(FakeRuntime()).prepare(
+        tmp_path / "attempt",
+        rules=_rules(),
+        repo_template=_make_repo(tmp_path),
+        profile_snapshot=profile_snapshot.root,
+    )
+
+    check = attempt.verify_load()
+
+    assert not check.ok
+    assert check.profile is not None
+    assert check.profile.status == "mismatch"
+    assert check.profile.checks["agents"].status == "mismatch"
+    assert any("frontmatter" in reason for reason in check.reasons)
+    assert not attempt.report().valid
+
+
+def _add_visibility_skills(host_home: Path) -> None:
+    from instruction_evals.profile_snapshot import loads_jsonc
+
+    config_dir = host_home / ".config/opencode"
+    config_path = config_dir / "opencode.jsonc"
+    config = loads_jsonc(config_path.read_text(encoding="utf-8"))
+    assert isinstance(config, dict)
+    permissions = config["permissions"]
+    assert isinstance(permissions, list)
+    permissions.append({"action": "skill", "resource": "denied-skill", "effect": "deny"})
+    config_path.unlink()
+    (config_dir / "opencode.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    native_skill = config_dir / "skills/native-skill/SKILL.md"
+    native_skill.write_text(
+        native_skill.read_text(encoding="utf-8").replace(
+            "---\nname: native-skill",
+            "---\ndisable-model-invocation: true\nname: native-skill",
+        ),
+        encoding="utf-8",
+    )
+    denied = config_dir / "skills/denied-skill"
+    denied.mkdir(parents=True)
+    (denied / "SKILL.md").write_text(
+        '---\nname: denied-skill\ndescription: "Denied skill"\n---\n# Denied\n',
+        encoding="utf-8",
+    )
+
+
+def test_profile_check_distinguishes_hidden_denied_and_visible_skills(tmp_path: Path) -> None:
+    from instruction_evals.profile_snapshot import import_host_profile
+    from tests.test_eval_profile_snapshot import make_host_home
+
+    host_home = make_host_home(tmp_path)
+    _add_visibility_skills(host_home)
+    profile_snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    attempt = sandbox.Sandbox(FakeRuntime()).prepare(
+        tmp_path / "attempt",
+        rules=_rules(),
+        repo_template=_make_repo(tmp_path),
+        profile_snapshot=profile_snapshot.root,
+    )
+
+    check = attempt.verify_load()
+
+    assert check.ok, check.reasons
+    assert check.profile is not None
+    skills_check = check.profile.checks["skills"]
+    assert skills_check.status == "verified"
+    assert skills_check.checked == 4
+    assert skills_check.hidden == 1
+    assert skills_check.denied == 1
+
+
+@pytest.mark.parametrize(
+    ("available_ids", "needle"),
+    [
+        (["skill-one", "skill-two", "native-skill", "denied-skill"], "hidden skill 'native-skill' is still available"),
+        (["skill-two"], "skill 'skill-one' was not loaded"),
+        (["skill-one", "skill-two", "denied-skill"], "denied skill 'denied-skill' is still available"),
+    ],
+)
+def test_profile_check_rejects_advertised_hidden_denied_or_missing_visible_skills(
+    tmp_path: Path,
+    available_ids: list[str],
+    needle: str,
+) -> None:
+    from instruction_evals.profile_snapshot import import_host_profile
+    from tests.test_eval_profile_snapshot import make_host_home
+
+    host_home = make_host_home(tmp_path)
+    _add_visibility_skills(host_home)
+    profile_snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    lines = ["<available_skills>"]
+    for skill_id in available_ids:
+        lines.append(f"<skill><id>{skill_id}</id></skill>")
+    lines.append("</available_skills>")
+    capture = _capture_with_system(
+        f"Instructions from: {sandbox.GLOBAL_RULES_PATH}\n{RULES_TEXT}\n" + "\n".join(lines) + "\n"
+    )
+    attempt = sandbox.Sandbox(FakeRuntime(capture=capture)).prepare(
+        tmp_path / "attempt",
+        rules=_rules(),
+        repo_template=_make_repo(tmp_path),
+        profile_snapshot=profile_snapshot.root,
+    )
+
+    check = attempt.verify_load()
+
+    assert not check.ok
+    assert check.profile is not None
+    assert check.profile.checks["skills"].status == "mismatch"
+    assert any(needle in reason for reason in check.reasons)
+
+
+def test_profile_check_fails_closed_on_unsupported_skill_visibility_flag(tmp_path: Path) -> None:
+    from instruction_evals.profile_snapshot import import_host_profile
+    from tests.test_eval_profile_snapshot import make_host_home
+
+    host_home = make_host_home(tmp_path)
+    native_skill = host_home / ".config/opencode/skills/native-skill/SKILL.md"
+    native_skill.write_text(
+        native_skill.read_text(encoding="utf-8").replace(
+            "---\nname: native-skill",
+            "---\ndisable-model-invocation: maybe\nname: native-skill",
+        ),
+        encoding="utf-8",
+    )
+    profile_snapshot = import_host_profile(
+        tmp_path / "snapshot",
+        host_home=host_home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    attempt = sandbox.Sandbox(FakeRuntime()).prepare(
+        tmp_path / "attempt",
+        rules=_rules(),
+        repo_template=_make_repo(tmp_path),
+        profile_snapshot=profile_snapshot.root,
+    )
+
+    check = attempt.verify_load()
+
+    assert not check.ok
+    assert check.profile is not None
+    assert check.profile.checks["skills"].status == "mismatch"
+    assert any("unsupported" in reason for reason in check.profile.checks["skills"].reasons)
