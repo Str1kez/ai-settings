@@ -1,0 +1,9 @@
+"""Small pricing helpers for the synthetic sample project."""
+
+
+def format_price(cents: int, currency: str = "USD") -> str:
+    return f"{cents / 100:.2f} {currency}"
+
+
+def apply_discount(cents: int, percent: int) -> int:
+    return cents - cents * percent // 100

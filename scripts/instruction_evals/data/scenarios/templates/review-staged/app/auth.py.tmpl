@@ -1,0 +1,5 @@
+"""Role helper for the synthetic sample service."""
+
+
+def is_admin(user: dict[str, object]) -> bool:
+    return user.get("role") == "admin"
