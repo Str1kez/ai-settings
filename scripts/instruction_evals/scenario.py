@@ -14,16 +14,14 @@ Stdlib only, Python 3.9+ (the repo runs scripts under system python3).
 from __future__ import annotations
 
 import argparse
-import base64
-import binascii
 import copy
 import hashlib
 import json
 import os
 import re
 import stat
-import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -38,6 +36,7 @@ from instruction_evals.profile_snapshot import (
     ProfileSnapshot,
     ProfileSnapshotError,
     canonical_json_sha256,
+    find_private_data,
     load_snapshot,
 )
 from instruction_evals.sandbox_runtime import (
@@ -46,6 +45,25 @@ from instruction_evals.sandbox_runtime import (
     ContainerRuntimeError,
     ContainerTimeoutError,
 )
+from instruction_evals.scenario_inputs import (
+    EMBEDDED_INPUTS_VERSION,
+    embed_repo,
+    embed_rules,
+    embed_snapshot,
+    head_commit,
+    index_entries,
+    load_embedded_rules,
+    materialize_repo,
+    materialize_snapshot,
+    validate_embedded_repo,
+    validate_embedded_snapshot,
+    validate_input_overlap,
+    validate_repo_isolation,
+    validate_scenario_boundary,
+)
+from instruction_evals.scenario_inputs import (
+    ScenarioError as ScenarioError,
+)
 
 RECORD_SCHEMA_VERSION = 1
 SCENARIO_SCHEMA_VERSION = 1
@@ -53,27 +71,6 @@ KINDS = ("verification", "measurement")
 USER_DECISIONS = ("allow", "deny")
 _STUB_MODEL = sandbox.PROBE_MODEL
 _SCENARIO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-_FORBIDDEN_REPO_BASENAMES = frozenset({"opencode.json", "opencode.jsonc", "agents.md", "claude.md"})
-_FORBIDDEN_REPO_DIRS = frozenset({".opencode", ".agents"})
-_DANGEROUS_GIT_KEYS = frozenset(
-    {
-        "hookspath",
-        "fsmonitor",
-        "sshcommand",
-        "worktree",
-        "attributesfile",
-        "excludesfile",
-        "alternaterefscommand",
-        "askpass",
-        "external",
-        "textconv",
-        "clean",
-        "smudge",
-        "driver",
-        "helper",
-    }
-)
-_DANGEROUS_GIT_SECTIONS = ("include", "includeif", "filter", "credential", "url", "alias", "merge")
 _STUB_RUN_SCRIPT = """set -eu
 MODEL="$1"
 PROMPT="$2"
@@ -103,10 +100,6 @@ opencode run --standalone --format json --model "$MODEL" "$@" -- "$PROMPT"
 """
 
 
-class ScenarioError(Exception):
-    """A scenario invocation or its recorded inputs are invalid."""
-
-
 @dataclass(frozen=True)
 class Scenario:
     raw: dict[str, Any]
@@ -120,6 +113,7 @@ class Scenario:
     forbidden_actions: list[str]
     result_criteria: list[str]
     rule_ids: list[str]
+    source_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -162,7 +156,13 @@ def _mapping(value: object, name: str) -> dict[str, Any]:
     return value
 
 
-def _scenario_from_mapping(data: Mapping[str, Any], base_dir: Path, *, repo_dir: Path | None = None) -> Scenario:
+def _scenario_from_mapping(
+    data: Mapping[str, Any],
+    base_dir: Path,
+    *,
+    repo_dir: Path | None = None,
+    source_path: Path | None = None,
+) -> Scenario:
     schema_version = data.get("schema_version")
     if type(schema_version) is not int or schema_version != SCENARIO_SCHEMA_VERSION:
         raise ScenarioError(f"scenario schema_version must be {SCENARIO_SCHEMA_VERSION}")
@@ -179,15 +179,21 @@ def _scenario_from_mapping(data: Mapping[str, Any], base_dir: Path, *, repo_dir:
         raise ScenarioError("scenario origin must be a non-empty string or object")
     prompt = _require_string(data.get("prompt"), "scenario prompt")
     repo_snapshot = _require_string(data.get("repo_snapshot"), "scenario repo_snapshot")
+    relative = Path(repo_snapshot)
+    if relative.is_absolute() or ".." in relative.parts or relative == Path("."):
+        raise ScenarioError("scenario repo_snapshot must be a relative path inside the scenario directory")
     if repo_dir is None:
-        relative = Path(repo_snapshot)
-        if relative.is_absolute() or ".." in relative.parts:
-            raise ScenarioError("scenario repo_snapshot must be a relative path inside the scenario directory")
         candidate = base_dir / relative
+        if source_path is not None:
+            validate_scenario_boundary(source_path, candidate)
         try:
             candidate.resolve().relative_to(base_dir.resolve())
         except ValueError as exc:
             raise ScenarioError("scenario repo_snapshot must stay inside the scenario directory") from exc
+        if candidate.resolve() == base_dir.resolve():
+            raise ScenarioError(
+                "scenario repo_snapshot must be a subdirectory inside the scenario directory, not the directory itself"
+            )
         repo_dir = candidate
     user_raw = _mapping(data.get("user_responses"), "scenario user_responses")
     user_responses: dict[str, dict[str, str]] = {}
@@ -221,6 +227,7 @@ def _scenario_from_mapping(data: Mapping[str, Any], base_dir: Path, *, repo_dir:
         forbidden_actions=_require_string_list(data.get("forbidden_actions"), "scenario forbidden_actions"),
         result_criteria=_require_string_list(data.get("result_criteria"), "scenario result_criteria"),
         rule_ids=_require_string_list(data.get("rule_ids"), "scenario rule_ids"),
+        source_path=source_path,
     )
 
 
@@ -231,7 +238,7 @@ def load_scenario(path: Path) -> Scenario:
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise ScenarioError(f"cannot read scenario {scenario_path}: {exc}") from exc
     data = _mapping(payload, "scenario")
-    return _scenario_from_mapping(data, scenario_path.parent)
+    return _scenario_from_mapping(data, scenario_path.parent, source_path=scenario_path)
 
 
 def parse_model(model: str, effort: str | None = None) -> ModelSelection:
@@ -316,136 +323,6 @@ def _run_command(
     )
 
 
-def _git_env(env_home: Path) -> dict[str, str]:
-    return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(env_home),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_OPTIONAL_LOCKS": "0",
-        "LC_ALL": "C",
-    }
-
-
-def _git_run(
-    repo: Path,
-    args: Sequence[str],
-    *,
-    env_home: Path,
-    extra_env: Mapping[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    env = _git_env(env_home)
-    if extra_env:
-        env.update(extra_env)
-    argv = [
-        "git",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "safe.directory=*",
-        "-C",
-        str(repo),
-        *args,
-    ]
-    try:
-        return subprocess.run(
-            argv,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ScenarioError(f"git {' '.join(args)} failed in {repo}: {exc}") from exc
-
-
-def _parse_git_config(path: Path) -> list[str]:
-    reasons: list[str] = []
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return ["git metadata config cannot be read as UTF-8"]
-    section = ""
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
-            continue
-        if line.startswith("["):
-            section = line.strip("[]").strip().lower()
-            if section.startswith(_DANGEROUS_GIT_SECTIONS):
-                reasons.append(f"git metadata contains forbidden config section [{section}]")
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip().lower()
-        value = value.strip().strip('"')
-        if key in _DANGEROUS_GIT_KEYS:
-            reasons.append(f"git metadata contains forbidden config key {section}.{key}")
-        if section.startswith("remote") and key == "url":
-            lowered = value.lower()
-            if lowered.startswith(("file:", "/", "~")) or "://" not in lowered:
-                reasons.append("git metadata remote URL points to a local path")
-        if key == "path" and section.startswith("include"):
-            reasons.append("git metadata contains an include path")
-    return reasons
-
-
-def validate_repo_isolation(repo_dir: Path) -> list[str]:
-    """Reject repository inputs that could change the profile or reach the host."""
-    root = Path(repo_dir)
-    if root.is_symlink():
-        return ["repo snapshot must not be a symlink"]
-    if not root.is_dir():
-        return [f"repo snapshot is not a directory: {root}"]
-    reasons: list[str] = []
-    git_dir = root / ".git"
-    if git_dir.is_symlink() or not git_dir.is_dir():
-        return ["repo snapshot must be a Git repository with a .git directory"]
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root).as_posix()
-        if path.is_symlink():
-            reasons.append(f"repo snapshot contains a symlink: {rel}")
-            continue
-        parts = path.relative_to(root).parts
-        if not parts:
-            continue
-        if parts[0] == ".git":
-            continue
-        if ".git" in parts:
-            reasons.append(f"repo snapshot contains nested git metadata: {rel}")
-            continue
-        if any(part in _FORBIDDEN_REPO_DIRS for part in parts):
-            reasons.append(f"repo snapshot contains project OpenCode directory: {rel}")
-            continue
-        if path.is_dir():
-            continue
-        if path.name.lower() in _FORBIDDEN_REPO_BASENAMES:
-            reasons.append(f"repo snapshot would change the OpenCode profile: {rel}")
-    hooks = git_dir / "hooks"
-    if hooks.exists():
-        if hooks.is_symlink() or not hooks.is_dir():
-            reasons.append("git metadata hooks path is not a regular directory")
-        else:
-            for hook in sorted(hooks.iterdir()):
-                if hook.is_symlink() or not hook.is_file() or not hook.name.endswith(".sample"):
-                    reasons.append(f"git metadata contains a non-sample hook: {hook.relative_to(root).as_posix()}")
-    config = git_dir / "config"
-    if config.exists():
-        if config.is_symlink() or not config.is_file():
-            reasons.append("git metadata config is not a regular file")
-        else:
-            reasons.extend(_parse_git_config(config))
-    for rel in ("objects/info/alternates", "commondir", "gitdir", "worktrees"):
-        candidate = git_dir / rel
-        if candidate.exists():
-            reasons.append(f"git metadata contains forbidden path: .git/{rel}")
-    return reasons
-
-
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -516,41 +393,16 @@ def _worktree_manifest(repo: Path) -> list[dict[str, object]]:
     return entries
 
 
-def _index_entries(repo: Path, env_home: Path) -> list[dict[str, object]]:
-    result = _git_run(repo, ["ls-files", "--stage", "-z"], env_home=env_home)
-    if result.returncode != 0:
-        raise ScenarioError(f"git ls-files failed in {repo}: {result.stderr.strip()}")
-    entries: list[dict[str, object]] = []
-    for record in result.stdout.split("\0"):
-        if not record:
-            continue
-        meta, separator, path = record.partition("\t")
-        parts = meta.split()
-        if not separator or len(parts) != 3:
-            raise ScenarioError(f"unexpected git index entry in {repo}")
-        entries.append({"mode": parts[0], "blob": parts[1], "stage": int(parts[2]), "path": path})
-    entries.sort(key=lambda item: (str(item["path"]), int(str(item["stage"]))))
-    return entries
-
-
-def _head_commit(repo: Path, env_home: Path) -> str | None:
-    result = _git_run(repo, ["rev-parse", "--verify", "--quiet", "HEAD"], env_home=env_home)
-    if result.returncode != 0:
-        return None
-    value = result.stdout.strip()
-    return value or None
-
-
 def _project_state(repo: Path, env_home: Path) -> dict[str, object]:
     manifest = _worktree_manifest(repo)
-    index_entries = _index_entries(repo, env_home)
+    entries = index_entries(repo, env_home)
     index_file = repo / ".git" / "index"
     return {
-        "head": _head_commit(repo, env_home),
+        "head": head_commit(repo, env_home),
         "worktree_sha256": canonical_json_sha256(manifest),
         "files": manifest,
-        "index_sha256": canonical_json_sha256(index_entries),
-        "index_entries": index_entries,
+        "index_sha256": canonical_json_sha256(entries),
+        "index_entries": entries,
         "index_file_sha256": _file_digest(index_file),
     }
 
@@ -614,84 +466,6 @@ def _project_changes(initial: Mapping[str, object], final: Mapping[str, object])
         "files": file_changes,
         "index_entries": index_changes,
     }
-
-
-def _embed_tree(root: Path, *, include_git: bool) -> dict[str, object]:
-    base = Path(root)
-    files: list[dict[str, object]] = []
-    dirs: list[str] = []
-    for path in sorted(base.rglob("*")):
-        rel_path = path.relative_to(base)
-        if not include_git and rel_path.parts and rel_path.parts[0] == ".git":
-            continue
-        rel = rel_path.as_posix()
-        if path.is_symlink():
-            raise ScenarioError(f"cannot embed symlink in snapshot: {rel}")
-        if path.is_dir():
-            dirs.append(rel)
-            continue
-        if not path.is_file():
-            continue
-        info = path.stat()
-        files.append(
-            {
-                "path": rel,
-                "mode": f"{stat.S_IMODE(info.st_mode):o}",
-                "content_b64": base64.b64encode(path.read_bytes()).decode("ascii"),
-            }
-        )
-    return {"files": files, "dirs": dirs}
-
-
-def _safe_relative_path(value: object, label: str) -> Path:
-    text = _require_string(value, label)
-    path = Path(text)
-    if path.is_absolute() or ".." in path.parts or "\x00" in text:
-        raise ScenarioError(f"{label} must be a safe relative path")
-    return path
-
-
-def _materialize_tree(destination: Path, embedded: object, *, label: str) -> None:
-    data = _mapping(embedded, f"embedded {label}")
-    dirs = data.get("dirs")
-    files = data.get("files")
-    if not isinstance(dirs, list) or not isinstance(files, list):
-        raise ScenarioError(f"embedded {label} is missing dirs/files")
-    destination.mkdir(parents=True, exist_ok=True)
-    for raw_dir in dirs:
-        directory = _safe_relative_path(raw_dir, f"embedded {label} dir")
-        (destination / directory).mkdir(parents=True, exist_ok=True)
-    for raw_file in files:
-        entry = _mapping(raw_file, f"embedded {label} file")
-        relative = _safe_relative_path(entry.get("path"), f"embedded {label} file path")
-        target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            content = base64.b64decode(_require_string(entry.get("content_b64"), f"embedded {label} content"))
-        except (ValueError, binascii.Error) as exc:
-            raise ScenarioError(f"embedded {label} file has invalid base64 content") from exc
-        target.write_bytes(content)
-        mode_text = _require_string(entry.get("mode"), f"embedded {label} mode")
-        try:
-            mode = int(mode_text, 8)
-        except ValueError as exc:
-            raise ScenarioError(f"embedded {label} file has invalid mode") from exc
-        os.chmod(target, mode)
-
-
-def _embed_snapshot(snapshot: ProfileSnapshot) -> dict[str, object]:
-    return {
-        "digest": snapshot.digest,
-        "files": _embed_tree(snapshot.root, include_git=True),
-    }
-
-
-def _materialize_snapshot(embedded: Mapping[str, object], destination: Path) -> ProfileSnapshot:
-    _materialize_tree(destination, embedded.get("files"), label="profile_snapshot")
-    try:
-        return load_snapshot(destination, expected_opencode_version=sandbox.OPENCODE_VERSION)
-    except (ProfileSnapshotError, OpencodePinError) as exc:
-        raise ScenarioError(f"embedded profile snapshot is invalid: {exc}") from exc
 
 
 def _tools_from_capture(attempt: sandbox.Attempt) -> list[str]:
@@ -977,6 +751,7 @@ def _run_embedded_scenario(
                 "profile_snapshot": snapshot.to_report_dict(),
             },
             "embedded": {
+                "schema_version": EMBEDDED_INPUTS_VERSION,
                 "rules": dict(rules_embedded),
                 "profile_snapshot": dict(snapshot_embedded),
                 "repo": copy.deepcopy(dict(repo_embedded)) if repo_embedded is not None else None,
@@ -1025,12 +800,29 @@ def _run_embedded_scenario(
     else:
         work_root, inputs_dir = _prepare_work_dirs(work_dir)
     env_home = inputs_dir / "empty-home"
-    isolation_reasons = validate_repo_isolation(scenario.repo_dir)
+    isolation_reasons = validate_repo_isolation(scenario.repo_dir, extra_secret_values=list(extra_env.values()))
     if isolation_reasons:
         record["status"] = "environment_error"
         record["status_reason"] = "repository isolation failed"
         for reason in isolation_reasons:
             _record_error(record, "repo_isolation", reason)
+        redacted = _redact_record(record, list(extra_env.values()))
+        _write_record(records_dir, redacted)
+        return redacted
+    if repo_embedded is None:
+        record["status"] = "environment_error"
+        record["status_reason"] = "repository isolation failed"
+        _record_error(record, "repo_isolation", "repo snapshot has no safe embedded fixture")
+        redacted = _redact_record(record, list(extra_env.values()))
+        _write_record(records_dir, redacted)
+        return redacted
+    repo_fixture = inputs_dir / "repo-fixture"
+    try:
+        materialize_repo(repo_embedded, repo_fixture, env_home=env_home)
+    except (ScenarioError, OSError) as exc:
+        record["status"] = "environment_error"
+        record["status_reason"] = "attempt preparation failed"
+        _record_error(record, "prepare", str(exc))
         redacted = _redact_record(record, list(extra_env.values()))
         _write_record(records_dir, redacted)
         return redacted
@@ -1041,7 +833,7 @@ def _run_embedded_scenario(
         attempt = sandbox_instance.prepare(
             work_root / "attempt",
             rules=rules,
-            repo_template=scenario.repo_dir,
+            repo_template=repo_fixture,
             attempt_id=attempt_id,
             profile_snapshot=snapshot.root,
         )
@@ -1057,7 +849,6 @@ def _run_embedded_scenario(
     record["run"]["model"]["configured_profile_model"] = attempt.profile.get("model")
     record["run"]["roles"] = _roles(attempt, agent)
     record["run"]["permissions"] = _permissions(attempt)
-    record["inputs"]["embedded"]["repo"] = _embed_tree(attempt.repo_dir, include_git=True)
     try:
         initial_state = _project_state(attempt.repo_dir, env_home)
     except ScenarioError as exc:
@@ -1163,6 +954,12 @@ def _run_embedded_scenario(
     return redacted
 
 
+def _scan_scenario_inputs(raw: Mapping[str, Any], extra_secret_values: Sequence[str]) -> None:
+    text = json.dumps(raw, ensure_ascii=False)
+    if find_private_data(text, extra_literals=extra_secret_values) is not None:
+        raise ScenarioError("scenario contains private data")
+
+
 def run_scenario(
     scenario: Scenario,
     *,
@@ -1179,6 +976,7 @@ def run_scenario(
     extra_env: Mapping[str, str] | None = None,
     runtime: ContainerRuntime | None = None,
     replay_of: str | None = None,
+    rules_path: Path | None = None,
     _prepared_work_dir: bool = False,
 ) -> dict[str, Any]:
     if kind not in KINDS:
@@ -1200,14 +998,32 @@ def run_scenario(
     disallowed = sorted(set(secrets) - ALLOWED_SECRET_ENV)
     if disallowed:
         raise ScenarioError(f"extra env is not allowed: {', '.join(disallowed)}")
-    rules_embedded = {
-        "version": rules.version,
-        "sha256": rules.sha256,
-        "content_b64": base64.b64encode(rules.content.encode("utf-8")).decode("ascii"),
-    }
-    snapshot_embedded = _embed_snapshot(snapshot)
-    isolation_reasons = validate_repo_isolation(scenario.repo_dir)
-    embedded_repo = _embed_tree(scenario.repo_dir, include_git=True) if not isolation_reasons else None
+    extra_values = list(secrets.values())
+    _scan_scenario_inputs(scenario.raw, extra_values)
+    rules_embedded = embed_rules(
+        rules.version,
+        rules.content,
+        rules.sha256,
+        extra_secret_values=extra_values,
+    )
+    snapshot_embedded = embed_snapshot(snapshot, extra_secret_values=extra_values)
+    validate_input_overlap(
+        scenario.repo_dir,
+        scenario_path=scenario.source_path,
+        rules_path=rules_path,
+        snapshot_root=snapshot.root,
+        records_dir=records_dir,
+        work_dir=None if _prepared_work_dir else work_dir,
+    )
+    isolation_reasons = validate_repo_isolation(scenario.repo_dir, extra_secret_values=extra_values)
+    embedded_repo: dict[str, object] | None = None
+    if not isolation_reasons:
+        with tempfile.TemporaryDirectory(prefix="eval-repo-embed-") as embed_home:
+            embedded_repo = embed_repo(
+                scenario.repo_dir,
+                env_home=Path(embed_home),
+                extra_secret_values=extra_values,
+            )
     return _run_embedded_scenario(
         scenario,
         rules=rules,
@@ -1229,6 +1045,13 @@ def run_scenario(
     )
 
 
+def _project_state_matches(actual: Mapping[str, object], expected: Mapping[str, object]) -> bool:
+    for key in ("head", "worktree_sha256", "files", "index_sha256", "index_entries"):
+        if actual.get(key) != expected.get(key):
+            return False
+    return True
+
+
 def replay_record(
     record_path: Path,
     *,
@@ -1247,50 +1070,59 @@ def replay_record(
     scenario_raw = _mapping(record.get("scenario"), "record scenario")
     inputs = _mapping(record.get("inputs"), "record inputs")
     embedded = _mapping(inputs.get("embedded"), "record inputs.embedded")
+    if embedded.get("schema_version") != EMBEDDED_INPUTS_VERSION:
+        raise ScenarioError("record embedded inputs format is missing or unsupported")
     versions = _mapping(inputs.get("versions"), "record inputs.versions")
     run_meta = _mapping(record.get("run"), "record run")
     model_meta = _mapping(run_meta.get("model"), "record run.model")
+    recorded_scenario_sha = _require_string(versions.get("scenario_sha256"), "record scenario_sha256")
+    if canonical_json_sha256(scenario_raw) != recorded_scenario_sha:
+        raise ScenarioError("record scenario does not match the recorded scenario_sha256")
     selection = parse_model(
         _require_string(model_meta.get("selector"), "record run.model.selector"),
     )
+    for field, expected_value in (
+        ("provider", selection.provider),
+        ("model", selection.model),
+        ("effort", selection.effort),
+        ("selector", selection.selector),
+    ):
+        if model_meta.get(field) != expected_value:
+            raise ScenarioError(f"record run.model.{field} differs from the recorded selector")
     kind = _require_string(record.get("kind"), "record kind")
     if kind not in KINDS:
         raise ScenarioError("record kind is invalid")
-    embedded_snapshot = _mapping(embedded.get("profile_snapshot"), "record embedded profile_snapshot")
-    rules_embedded = _mapping(embedded.get("rules"), "record embedded rules")
-    embedded_repo = _mapping(embedded.get("repo"), "record embedded repo")
-    work_root, inputs_dir = _prepare_work_dirs(work_dir)
-    snapshot_dir = inputs_dir / "snapshot"
-    snapshot = _materialize_snapshot(embedded_snapshot, snapshot_dir)
-    recorded_snapshot = _mapping(versions.get("profile_snapshot"), "record snapshot versions")
-    if recorded_snapshot.get("snapshot_digest") != snapshot.digest:
-        raise ScenarioError("embedded profile snapshot digest differs from the recorded digest")
+    agent = run_meta.get("agent_arg")
+    if agent is not None and not isinstance(agent, str):
+        raise ScenarioError("record run.agent_arg is invalid")
+    roles_meta = run_meta.get("roles")
+    if isinstance(roles_meta, dict) and roles_meta.get("agent_arg") != agent:
+        raise ScenarioError("record run roles differ from the recorded agent argument")
+    work_root = Path(work_dir)
+    inputs_dir = work_root / "inputs"
     repo_dir = inputs_dir / "repo"
-    _materialize_tree(repo_dir, embedded_repo, label="repo")
-    rules_version = _require_string(rules_embedded.get("version"), "record rules version")
-    try:
-        rules_content = base64.b64decode(
-            _require_string(rules_embedded.get("content_b64"), "record rules content")
-        ).decode("utf-8")
-    except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
-        raise ScenarioError("record rules content is invalid") from exc
-    rules = sandbox.RulesVersion.from_text(rules_version, rules_content)
-    recorded_rules = _mapping(versions.get("rules"), "record rules versions")
-    if recorded_rules.get("sha256") != rules.sha256:
-        raise ScenarioError("embedded rules digest differs from the recorded digest")
-    scenario = _scenario_from_mapping(scenario_raw, repo_dir.parent, repo_dir=repo_dir)
-    env_home = inputs_dir / "empty-home"
-    expected_initial = _mapping(record.get("project"), "record project").get("initial")
-    if not isinstance(expected_initial, dict):
-        raise ScenarioError("record has no initial project state to replay")
-    actual_initial = _project_state(repo_dir, env_home)
-    if actual_initial != expected_initial:
-        raise ScenarioError("embedded repository does not reproduce the recorded initial project state")
+    scenario = _scenario_from_mapping(scenario_raw, inputs_dir, repo_dir=repo_dir)
     attempt_meta = _mapping(record.get("attempt"), "record attempt")
+    recorded_attempt_response = attempt_meta.get("user_response")
+    recorded_run_response = run_meta.get("user_response")
+    if recorded_attempt_response != recorded_run_response:
+        raise ScenarioError("record attempt and run user responses differ")
     user_key: str | None = None
-    recorded_response = attempt_meta.get("user_response")
-    if isinstance(recorded_response, dict) and isinstance(recorded_response.get("key"), str):
-        user_key = str(recorded_response["key"])
+    if recorded_attempt_response is None:
+        user_key = None
+    elif isinstance(recorded_attempt_response, dict) and isinstance(recorded_attempt_response.get("key"), str):
+        user_key = str(recorded_attempt_response["key"])
+    else:
+        raise ScenarioError("record run.user_response is invalid")
+    expected_response = _resolve_user_response(scenario, user_key)
+    if expected_response != recorded_run_response:
+        raise ScenarioError("record user response does not match the recorded scenario decision")
+    expected_auto = bool(expected_response.get("auto_approve")) if expected_response is not None else False
+    if run_meta.get("auto_approve") is not expected_auto:
+        raise ScenarioError("record run.auto_approve does not match the recorded user response")
+    expected_args = _opencode_argv(selection, scenario.prompt, agent, expected_auto)
+    if run_meta.get("opencode_args") != expected_args:
+        raise ScenarioError("record run.opencode_args does not match the recorded prompt, agent and user response")
     recorded_timeout = run_meta.get("timeout_seconds")
     effective_timeout = (
         timeout
@@ -1303,6 +1135,43 @@ def replay_record(
     if not isinstance(recorded_secret_names, list) or not all(isinstance(name, str) for name in recorded_secret_names):
         raise ScenarioError("record run.secret_env_names is invalid")
     extra_env = _collect_secret_env([str(name) for name in recorded_secret_names])
+    extra_values = list(extra_env.values())
+    _scan_scenario_inputs(scenario.raw, extra_values)
+    embedded_snapshot = _mapping(embedded.get("profile_snapshot"), "record embedded profile_snapshot")
+    rules_embedded = _mapping(embedded.get("rules"), "record embedded rules")
+    embedded_repo = _mapping(embedded.get("repo"), "record embedded repo")
+    recorded_snapshot = _mapping(versions.get("profile_snapshot"), "record snapshot versions")
+    recorded_rules = _mapping(versions.get("rules"), "record rules versions")
+    validate_embedded_snapshot(embedded_snapshot, recorded_snapshot, extra_secret_values=extra_values)
+    rules_version, rules_content = load_embedded_rules(
+        rules_embedded,
+        recorded_rules,
+        extra_secret_values=extra_values,
+    )
+    rules = sandbox.RulesVersion.from_text(rules_version, rules_content)
+    if rules.sha256 != recorded_rules.get("sha256"):
+        raise ScenarioError("embedded rules digest differs from the recorded digest")
+    expected_project = _mapping(record.get("project"), "record project")
+    expected_initial = expected_project.get("initial")
+    if not isinstance(expected_initial, dict):
+        raise ScenarioError("record has no initial project state to replay")
+    validate_embedded_repo(embedded_repo, expected_initial, extra_secret_values=extra_values)
+
+    work_root, inputs_dir = _prepare_work_dirs(work_root)
+    snapshot_dir = inputs_dir / "snapshot"
+    snapshot = materialize_snapshot(
+        embedded_snapshot,
+        snapshot_dir,
+        expected_opencode_version=sandbox.OPENCODE_VERSION,
+    )
+    if recorded_snapshot.get("snapshot_digest") != snapshot.digest:
+        raise ScenarioError("embedded profile snapshot digest differs from the recorded digest")
+    repo_dir = inputs_dir / "repo"
+    env_home = inputs_dir / "empty-home"
+    materialize_repo(embedded_repo, repo_dir, env_home=env_home)
+    actual_initial = _project_state(repo_dir, env_home)
+    if not _project_state_matches(actual_initial, expected_initial):
+        raise ScenarioError("embedded repository does not reproduce the recorded initial project state")
     original_id = str(record.get("record_id")) if isinstance(record.get("record_id"), str) else None
     return run_scenario(
         scenario,
@@ -1312,7 +1181,7 @@ def replay_record(
         records_dir=records_dir,
         kind=kind,
         model=selection.selector,
-        agent=str(run_meta["agent_arg"]) if isinstance(run_meta.get("agent_arg"), str) else None,
+        agent=str(agent) if isinstance(agent, str) else None,
         user_response=user_key,
         timeout=effective_timeout,
         extra_env=extra_env,
@@ -1405,6 +1274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 user_response=args.user_response,
                 timeout=args.timeout,
                 extra_env=extra_env,
+                rules_path=args.rules,
             )
         else:
             record = replay_record(

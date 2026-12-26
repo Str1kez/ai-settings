@@ -13,7 +13,7 @@ import copy
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -385,6 +385,11 @@ class _PrivacyScan:
             if literal and literal in text:
                 return "secret"
         return None
+
+
+def find_private_data(text: str, *, extra_literals: Sequence[str] = ()) -> str | None:
+    """Return ``host path`` or ``secret`` when text must not leave the host."""
+    return _PrivacyScan(secret_literals=tuple(extra_literals)).find(text)
 
 
 def _safe_label(value: str, privacy: _PrivacyScan, *, fallback: str = "<private>") -> str:
