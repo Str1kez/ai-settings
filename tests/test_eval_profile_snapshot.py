@@ -1,6 +1,9 @@
+import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -9,6 +12,7 @@ from instruction_evals.profile_snapshot import (
     ALLOWED_SECRET_ENV,
     ProfileSnapshot,
     ProfileSnapshotError,
+    canonical_json_sha256,
     import_host_profile,
     load_snapshot,
     loads_jsonc,
@@ -133,7 +137,7 @@ def make_host_home(root: Path) -> Path:
         encoding="utf-8",
     )
     (skill_one / "references/guide.md").write_text("skill guide\n", encoding="utf-8")
-    external_skill = root / "external-skill-two"
+    external_skill = root / "ai-settings" / "skills" / "skill-two"
     external_skill.mkdir(parents=True)
     (external_skill / "SKILL.md").write_text(
         '---\nname: skill-two\ndescription: "Second synthetic skill"\n---\n# Skill Two\n',
@@ -460,3 +464,317 @@ def test_prepare_rejects_snapshot_version_mismatch(tmp_path: Path) -> None:
 
 def test_default_allowed_env_is_explicit() -> None:
     assert ALLOWED_SECRET_ENV == frozenset({"OPENCODE_PROVIDER_KEY", "EVAL_PROVIDER_KEY"})
+
+
+SYNTHETIC_TOKEN = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+SAFE_RULES_EXAMPLES = (
+    "\n"
+    "- Generic examples: `~/.ssh/id_rsa`, `/home/user/project`, `/Users/example/repo`, `/home/node/repo`.\n"
+    "- Never commit `.env`, `credentials.json`, `*.pem`, `*.key` or `id_rsa`.\n"
+    "- Placeholders: `sk-...`, `ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`, `{env:OPENCODE_PROVIDER_KEY}`.\n"
+    "- Public endpoint: https://example.com/docs\n"
+)
+
+
+def _write_host_config(host_home: Path, config: dict[str, object]) -> None:
+    (host_home / ".config/opencode/opencode.jsonc").write_text(json.dumps(config), encoding="utf-8")
+
+
+def _manifest_dict(snapshot: ProfileSnapshot) -> dict[str, object]:
+    data: object = json.loads((snapshot.root / "manifest.json").read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    return cast(dict[str, object], data)
+
+
+def _save_manifest(snapshot: ProfileSnapshot, manifest: dict[str, object]) -> None:
+    without_digest = {key: value for key, value in manifest.items() if key != "digest"}
+    manifest["digest"] = canonical_json_sha256(without_digest)
+    (snapshot.root / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _rewrite_snapshot_file(snapshot: ProfileSnapshot, rel: str, data: bytes) -> None:
+    path = snapshot.config_dir / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    manifest = _manifest_dict(snapshot)
+    raw_files = manifest["files"]
+    assert isinstance(raw_files, dict)
+    files = {str(key): str(value) for key, value in raw_files.items()}
+    files[rel] = hashlib.sha256(data).hexdigest()
+    manifest["files"] = files
+    if rel == "AGENTS.md":
+        manifest["rules_sha256"] = files[rel]
+    if rel == "opencode.json":
+        manifest["profile_sha256"] = canonical_json_sha256(json.loads(data))
+    _save_manifest(snapshot, manifest)
+
+
+def _rewrite_snapshot_profile(snapshot: ProfileSnapshot, profile: dict[str, object]) -> None:
+    data = (json.dumps(profile, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    _rewrite_snapshot_file(snapshot, "opencode.json", data)
+
+
+def test_import_excludes_unsafe_shell_allow_rules_and_keeps_safe_permissions(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path)
+    _write_host_config(
+        host_home,
+        {
+            "permissions": [
+                {"action": "shell", "resource": "bash *", "effect": "allow"},
+                {"action": "shell", "resource": "python*", "effect": "allow"},
+                {"action": "shell", "resource": "bash -c *", "effect": "allow"},
+                {"action": "shell", "resource": "git commit *", "effect": "allow"},
+                {"action": "read", "resource": "*", "effect": "allow"},
+                {"action": "shell", "resource": "git push *", "effect": "ask"},
+                {"action": "shell", "resource": "rm -rf *", "effect": "allow"},
+            ]
+        },
+    )
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+
+    permissions = snapshot.profile["permissions"]
+    base = sandbox.load_base_profile()
+    base_ask = [rule for rule in base["permissions"] if rule["effect"] == "ask"]
+    base_deny = [rule for rule in base["permissions"] if rule["effect"] == "deny"]
+    assert permissions[: len(base_ask)] == base_ask
+    assert permissions[-len(base_deny) :] == base_deny
+    assert not any(rule["resource"] in {"bash *", "python*", "bash -c *"} for rule in permissions)
+    assert {"action": "shell", "resource": "git commit *", "effect": "allow"} in permissions
+    assert {"action": "read", "resource": "*", "effect": "allow"} in permissions
+    assert {"action": "shell", "resource": "git push *", "effect": "ask"} in permissions
+    assert any("shell allow" in item and "permissions[" in item for item in snapshot.differences)
+
+
+def test_import_sanitizes_private_paths_and_tokens_in_config_keys_and_values(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path)
+    private_path = str(host_home / "private" / "provider-cache")
+    config: dict[str, object] = {
+        "providers": {
+            SYNTHETIC_TOKEN: {"settings": {"baseURL": "http://127.0.0.1:17321"}},
+            "zai": {
+                "settings": {
+                    "baseURL": "http://127.0.0.1:17321",
+                    "description": SYNTHETIC_TOKEN,
+                    "cacheDir": private_path,
+                    "apiKey": "{env:OPENCODE_PROVIDER_KEY}",
+                }
+            },
+        },
+        "agents": {SYNTHETIC_TOKEN: {"description": "Evil"}},
+        "theme": "synthetic",
+    }
+    _write_host_config(host_home, config)
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+
+    texts = _snapshot_texts(snapshot)
+    report = json.dumps(snapshot.to_report_dict(), ensure_ascii=False)
+    for secret in (SYNTHETIC_TOKEN, private_path):
+        assert secret not in texts
+        assert secret not in report
+    providers = snapshot.profile["providers"]
+    assert list(providers) == ["zai"]
+    assert providers["zai"]["settings"] == {
+        "baseURL": "http://127.0.0.1:17321",
+        "apiKey": "{env:OPENCODE_PROVIDER_KEY}",
+    }
+    assert not snapshot.profile.get("agents")
+    assert any("secret value excluded" in item and "description" in item for item in snapshot.differences)
+    assert any("host path excluded" in item and "cacheDir" in item for item in snapshot.differences)
+    assert any("private config key excluded" in item for item in snapshot.differences)
+
+
+def test_import_keeps_safe_rule_examples_and_rejects_private_rules_or_agent_data(tmp_path: Path) -> None:
+    safe_home = make_host_home(tmp_path / "safe")
+    (safe_home / ".config/opencode/AGENTS.md").write_text(HOST_RULES + SAFE_RULES_EXAMPLES, encoding="utf-8")
+    safe_snapshot = _import_snapshot(safe_home, tmp_path / "safe-snapshot")
+    assert "skill-one" in safe_snapshot.skills
+    assert HOST_RULES + SAFE_RULES_EXAMPLES == (safe_snapshot.config_dir / "AGENTS.md").read_text(encoding="utf-8")
+
+    for marker in (SYNTHETIC_TOKEN, str(safe_home / "private" / "rules.md")):
+        home = make_host_home(tmp_path / f"rules-{len(marker)}")
+        (home / ".config/opencode/AGENTS.md").write_text(HOST_RULES + "\n" + marker + "\n", encoding="utf-8")
+        with pytest.raises(ProfileSnapshotError) as exc:
+            _import_snapshot(home, tmp_path / f"rules-snapshot-{len(marker)}")
+        assert marker not in str(exc.value)
+
+    bad_agent_home = make_host_home(tmp_path / "agent")
+    (bad_agent_home / ".config/opencode/agents/coder.md").write_text(
+        "---\ndescription: Bad\nmode: subagent\n---\n" + SYNTHETIC_TOKEN + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ProfileSnapshotError) as agent_exc:
+        _import_snapshot(bad_agent_home, tmp_path / "agent-snapshot")
+    assert SYNTHETIC_TOKEN not in str(agent_exc.value)
+
+
+def test_import_excludes_skills_with_private_data_without_dropping_safe_skills(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path)
+    private_path = str(host_home / "private" / "notes.md")
+    skill_two = tmp_path / "ai-settings" / "skills" / "skill-two"
+    (skill_two / "references").mkdir()
+    (skill_two / "references" / "leak.md").write_text(SYNTHETIC_TOKEN + "\n", encoding="utf-8")
+    native = host_home / ".config/opencode/skills/native-skill/SKILL.md"
+    native.write_text(native.read_text(encoding="utf-8") + "\n" + private_path + "\n", encoding="utf-8")
+    flat_bad = host_home / ".agents/skills/flat-bad.md"
+    flat_bad.write_text("# Flat\n\n" + SYNTHETIC_TOKEN + "\n", encoding="utf-8")
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+
+    assert snapshot.skills == ("skill-one",)
+    assert not any(rel.startswith("skills/skill-two") for rel in snapshot.files)
+    assert "skills/native-skill/SKILL.md" not in snapshot.files
+    assert "skills/flat-bad.md" not in snapshot.files
+    texts = _snapshot_texts(snapshot)
+    assert SYNTHETIC_TOKEN not in texts
+    assert private_path not in texts
+    assert any("skill excluded: skill-two" in item for item in snapshot.differences)
+    assert any("skill excluded: native-skill" in item for item in snapshot.differences)
+    assert any("skill excluded: flat-bad" in item for item in snapshot.differences)
+    assert set(snapshot.excluded["skills"]) == {"skill-two", "native-skill", "flat-bad"}
+
+
+def test_load_snapshot_rejects_tampered_settings_permissions_and_agents_with_recomputed_digest(
+    tmp_path: Path,
+) -> None:
+    host_home = make_host_home(tmp_path / "host")
+    mutations: list[tuple[str, dict[str, object]]] = [
+        ("shell", {"shell": "/bin/sh"}),
+        ("update", {"update": "auto"}),
+        ("share", {"share": "enabled"}),
+        ("base-ask", {"permissions": [{"action": "shell", "resource": "*", "effect": "allow"}]}),
+        (
+            "agents",
+            {
+                "agents": {
+                    "evil": {
+                        "permissions": [
+                            {"action": "shell", "resource": "bash *", "effect": "allow"},
+                        ]
+                    }
+                }
+            },
+        ),
+        ("unknown-key", {"instructions": ["/home/user/private.md"]}),
+    ]
+    for index, (_name, patch) in enumerate(mutations):
+        snapshot = _import_snapshot(host_home, tmp_path / f"snapshot-{index}")
+        profile = dict(snapshot.profile)
+        profile.update(patch)
+        _rewrite_snapshot_profile(snapshot, profile)
+        with pytest.raises(ProfileSnapshotError):
+            load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot-reordered")
+    profile = dict(snapshot.profile)
+    permissions = list(profile["permissions"])
+    base_deny = [rule for rule in permissions if rule["effect"] == "deny"]
+    host_rules = [rule for rule in permissions if rule["effect"] != "deny"]
+    profile["permissions"] = base_deny + host_rules
+    _rewrite_snapshot_profile(snapshot, profile)
+    with pytest.raises(ProfileSnapshotError):
+        load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+
+def test_load_snapshot_rejects_private_data_in_tampered_files_and_config(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "host")
+    cases = ("rules", "agent", "skill", "config-value", "config-key")
+    for index, case in enumerate(cases):
+        snapshot = _import_snapshot(host_home, tmp_path / f"snapshot-{index}")
+        marker = SYNTHETIC_TOKEN if case != "agent" else str(host_home / "private" / "agent.md")
+        if case == "rules":
+            _rewrite_snapshot_file(snapshot, "AGENTS.md", (HOST_RULES + "\n" + marker + "\n").encode("utf-8"))
+        elif case == "agent":
+            data = (snapshot.config_dir / "agents/coder.md").read_bytes() + b"\n" + marker.encode("utf-8") + b"\n"
+            _rewrite_snapshot_file(snapshot, "agents/coder.md", data)
+        elif case == "skill":
+            data = (snapshot.config_dir / "skills/skill-one/SKILL.md").read_bytes()
+            _rewrite_snapshot_file(snapshot, "skills/skill-one/SKILL.md", data + b"\n" + marker.encode("utf-8"))
+        elif case == "config-value":
+            profile = dict(snapshot.profile)
+            providers = json.loads(json.dumps(profile["providers"]))
+            providers["zai"]["settings"]["description"] = marker
+            profile["providers"] = providers
+            _rewrite_snapshot_profile(snapshot, profile)
+        else:
+            profile = dict(snapshot.profile)
+            providers = json.loads(json.dumps(profile["providers"]))
+            providers[marker] = {"settings": {"baseURL": "http://127.0.0.1:17321"}}
+            profile["providers"] = providers
+            _rewrite_snapshot_profile(snapshot, profile)
+        with pytest.raises(ProfileSnapshotError) as exc:
+            load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+        assert marker not in str(exc.value)
+
+
+def test_load_snapshot_rejects_agent_file_with_weakened_permissions(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "host")
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+    agent = snapshot.config_dir / "agents/coder.md"
+    text = agent.read_text(encoding="utf-8").replace(
+        '  - action: edit\n    resource: "*"\n    effect: allow\n',
+        '  - action: shell\n    resource: "bash *"\n    effect: allow\n',
+    )
+    _rewrite_snapshot_file(snapshot, "agents/coder.md", text.encode("utf-8"))
+
+    with pytest.raises(ProfileSnapshotError):
+        load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+
+def test_import_allows_installed_symlinks_but_rejects_links_outside_allowed_roots(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "legit")
+    repo_root = tmp_path / "legit" / "ai-settings"
+    repo_agent = repo_root / "agents" / "reviewer" / "AGENT.md"
+    repo_agent.parent.mkdir(parents=True)
+    repo_agent.write_text(
+        "---\ndescription: Reviewer\nmode: subagent\n---\nYou are reviewer.\n",
+        encoding="utf-8",
+    )
+    os.symlink(repo_agent, host_home / ".config/opencode/agents/reviewer.md")
+    snapshot = _import_snapshot(host_home, tmp_path / "legit-snapshot")
+    assert "skill-two" in snapshot.skills
+    assert "reviewer" in snapshot.agents
+    assert "agents/reviewer.md" in snapshot.files
+
+    bad_skill_root = tmp_path / "outside-skill"
+    bad_skill_root.mkdir()
+    (bad_skill_root / "SKILL.md").write_text("# Outside\n", encoding="utf-8")
+    deep_skill = tmp_path / "outside-deep" / "skill"
+    deep_skill.mkdir(parents=True)
+    (deep_skill / "SKILL.md").write_text("# Outside\n", encoding="utf-8")
+    outside_file = tmp_path / "outside.md"
+    outside_file.write_text("# Outside\n", encoding="utf-8")
+    for index, setup in enumerate(("skill-root", "flat", "agent", "aux", "source-root", "agents-root", "home-private")):
+        home = make_host_home(tmp_path / f"bad-{index}")
+        if setup == "skill-root":
+            os.symlink(bad_skill_root, home / ".agents/skills/evil")
+        elif setup == "flat":
+            os.symlink(outside_file, home / ".agents/skills/evil.md")
+        elif setup == "agent":
+            os.symlink(outside_file, home / ".config/opencode/agents/evil.md")
+        elif setup == "aux":
+            target = tmp_path / f"bad-{index}" / "ai-settings" / "skills" / "skill-two" / "references"
+            target.mkdir(parents=True)
+            os.symlink(outside_file, target / "leak.md")
+        elif setup == "source-root":
+            skills_root = home / ".agents/skills"
+            shutil.rmtree(skills_root)
+            os.symlink(tmp_path / "outside-deep", skills_root)
+        elif setup == "agents-root":
+            agents_root = home / ".agents"
+            shutil.rmtree(agents_root)
+            private_root = home / "private-agents"
+            (private_root / "skills" / "stolen").mkdir(parents=True)
+            (private_root / "skills" / "stolen" / "SKILL.md").write_text("# Stolen\n", encoding="utf-8")
+            os.symlink(private_root, agents_root)
+        else:
+            private_skill = home / "private" / "skill"
+            private_skill.mkdir(parents=True)
+            (private_skill / "SKILL.md").write_text("# Private\n", encoding="utf-8")
+            os.symlink(private_skill, home / ".agents/skills/private")
+        with pytest.raises(ProfileSnapshotError):
+            _import_snapshot(home, tmp_path / f"bad-snapshot-{index}")
