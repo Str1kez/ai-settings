@@ -26,10 +26,11 @@ SNAPSHOT_MANIFEST_VERSION = 1
 
 _ENV_REF_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 _FILE_REF_RE = re.compile(r"\{file:")
-_SECRET_KEY_RE = re.compile(
-    r"(?i)^(api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|token|secret|"
-    r"client[_-]?secret|password|passwd|credentials?|authorization|cookie|set-cookie)$"
+_SECRET_KEY_NAMES = (
+    r"api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|token|secret|"
+    r"client[_-]?secret|password|passwd|credentials?|authorization|cookie|set-cookie"
 )
+_SECRET_KEY_RE = re.compile(rf"(?i)^(?:{_SECRET_KEY_NAMES})$")
 _SAFE_TOP_ALLOW_ACTIONS = frozenset(
     {"shell", "read", "edit", "glob", "grep", "subagent", "skill", "question", "webfetch", "websearch"}
 )
@@ -136,10 +137,54 @@ _TOKEN_PATTERNS = (
         r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]+[-_])+(?:secret|token|password)(?:[-_][A-Za-z0-9]+)*(?![A-Za-z0-9])"
     ),
     re.compile(r"(?<![A-Za-z0-9])[A-Z0-9_-]*(?:SECRET|TOKEN|PASSWORD)[A-Z0-9_-]*(?![A-Za-z0-9])"),
-    re.compile(
-        r"(?i)(?<![A-Za-z0-9])(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|token|secret|password|passwd)\s*[:=]\s*[\"']?[A-Za-z0-9_./+=-]{8,}"
-    ),
 )
+_CREDENTIAL_ASSIGN_RE = re.compile(
+    rf"""(?ix)
+    (?<![A-Za-z0-9])
+    (?P<quote>["']?)
+    (?P<key>{_SECRET_KEY_NAMES})
+    (?P=quote)
+    (?![A-Za-z0-9])
+    \s*
+    (?<![=!<>:])
+    (?P<op>[:=])
+    (?![=:>])
+    \s*
+    """
+)
+_CREDENTIAL_TYPE_WORDS = frozenset(
+    {
+        "str",
+        "string",
+        "int",
+        "integer",
+        "number",
+        "float",
+        "bool",
+        "boolean",
+        "bytes",
+        "char",
+        "none",
+        "null",
+        "nil",
+        "true",
+        "false",
+        "any",
+        "unknown",
+        "object",
+        "optional",
+        "list",
+        "dict",
+        "tuple",
+        "set",
+        "array",
+        "map",
+        "secretstr",
+    }
+)
+_CREDENTIAL_REFERENCE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
+_AUTH_SCHEMES = frozenset({"bearer", "basic", "digest", "token"})
+_CREDENTIAL_UNQUOTED_DELIMITERS = ' \t\r\n,;"`<>()[]{}'
 _TOKEN_PLACEHOLDER_MARKERS = (
     "example",
     "placeholder",
@@ -152,7 +197,7 @@ _TOKEN_PLACEHOLDER_MARKERS = (
     "xxxx",
     "000000",
 )
-_URL_CREDENTIALS_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/'\"`<>]+@")
+_URL_CREDENTIALS_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/?#\"`<>@]+@")
 _SAFE_METADATA_RE = re.compile(r"^[A-Za-z0-9$_.@+-][A-Za-z0-9$_.@+/-]{0,127}$")
 
 _DROP = object()
@@ -168,6 +213,27 @@ def _is_under(path: Path, root: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _assert_directory_chain_no_symlinks(anchor: Path, parts: tuple[str, ...], label: str) -> None:
+    current = anchor
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            raise ProfileSnapshotError(f"{label} contains a symlink")
+        if not current.is_dir():
+            return
+
+
+def _validate_host_roots(home: Path) -> None:
+    if home.is_symlink():
+        raise ProfileSnapshotError("host home directory must not be a symlink")
+    _assert_directory_chain_no_symlinks(home, (".config",), "host config root")
+    _assert_directory_chain_no_symlinks(home, (".config", "opencode"), "host OpenCode config directory")
+    _assert_directory_chain_no_symlinks(home, (".agents",), "host skills root")
+    _assert_directory_chain_no_symlinks(home, (".agents", "skills"), "host skills directory")
+    _assert_directory_chain_no_symlinks(home, (".config", "opencode", "agents"), "host agents directory")
+    _assert_directory_chain_no_symlinks(home, (".config", "opencode", "skills"), "host config skills directory")
 
 
 def _is_safe_metadata(value: str) -> bool:
@@ -204,6 +270,87 @@ def _contains_private_path(text: str) -> bool:
     return False
 
 
+def _is_credential_literal(value: str, key: str, *, call_suffix: bool = False) -> bool:
+    candidate = value.strip()
+    if not candidate:
+        return False
+    parts = candidate.split(None, 1)
+    if parts[0].lower() in _AUTH_SCHEMES:
+        if len(parts) == 1:
+            return False
+        return _is_credential_literal(parts[1], key)
+    if _ENV_REF_RE.search(candidate) is not None or _FILE_REF_RE.search(candidate) is not None:
+        return False
+    if _is_placeholder_token(candidate):
+        return False
+    if all(not char.isalnum() for char in candidate):
+        return False
+    if candidate.startswith(("$", "<", "{{", "%")) or "${" in candidate or "{{" in candidate:
+        return False
+    if call_suffix:
+        return False
+    lower = candidate.lower()
+    if lower in _CREDENTIAL_TYPE_WORDS:
+        return False
+    type_tokens = [part.strip().lower() for part in candidate.split("|")]
+    if all(part in _CREDENTIAL_TYPE_WORDS for part in type_tokens):
+        return False
+    if "[" in candidate and "]" in candidate:
+        head = candidate.split("[", 1)[0].strip().lower()
+        if head in _CREDENTIAL_TYPE_WORDS:
+            return False
+    if _CREDENTIAL_REFERENCE_RE.match(candidate) is not None:
+        return False
+    normalized_candidate = re.sub(r"[^a-z0-9]", "", lower)
+    normalized_key = re.sub(r"[^a-z0-9]", "", key.lower())
+    if normalized_candidate == normalized_key:
+        return False
+    return True
+
+
+def _read_credential_value(text: str, index: int) -> tuple[str, int, bool]:
+    while index < len(text) and text[index] in " \t":
+        index += 1
+    if index < len(text) and text[index] in "\"'":
+        quote = text[index]
+        index += 1
+        chars: list[str] = []
+        while index < len(text) and text[index] not in "\r\n":
+            char = text[index]
+            if char == "\\" and index + 1 < len(text):
+                chars.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                index += 1
+                break
+            chars.append(char)
+            index += 1
+        return "".join(chars), index, False
+    start = index
+    while index < len(text) and text[index] not in _CREDENTIAL_UNQUOTED_DELIMITERS:
+        index += 1
+    call_suffix = index < len(text) and text[index] in "(["
+    return text[start:index], index, call_suffix
+
+
+def _credential_assignment_matches(text: str) -> list[str]:
+    matches: list[str] = []
+    for match in _CREDENTIAL_ASSIGN_RE.finditer(text):
+        key = match.group("key")
+        value, index, call_suffix = _read_credential_value(text, match.end())
+        if value.lower() in _AUTH_SCHEMES:
+            remainder_index = index
+            while remainder_index < len(text) and text[remainder_index] in " \t":
+                remainder_index += 1
+            if remainder_index >= len(text) or text[remainder_index] in "\r\n":
+                continue
+            value, index, call_suffix = _read_credential_value(text, remainder_index)
+        if value and _is_credential_literal(value, key, call_suffix=call_suffix):
+            matches.append(value)
+    return matches
+
+
 def _token_matches(text: str) -> list[str]:
     matches: list[str] = []
     for pattern in _TOKEN_PATTERNS:
@@ -211,6 +358,7 @@ def _token_matches(text: str) -> list[str]:
             token = match.group(0)
             if not _is_placeholder_token(token):
                 matches.append(token)
+    matches.extend(_credential_assignment_matches(text))
     return matches
 
 
@@ -234,7 +382,7 @@ class _PrivacyScan:
         if _contains_token(text):
             return "secret"
         for literal in self.secret_literals:
-            if len(literal) >= 6 and literal in text:
+            if literal and literal in text:
                 return "secret"
         return None
 
@@ -262,7 +410,7 @@ def _collect_config_literals(value: object, literals: set[str], *, secret_contex
                 continue
             if _SECRET_KEY_RE.match(key) and isinstance(child, str):
                 if _ENV_REF_RE.fullmatch(child) is None and not _FILE_REF_RE.search(child):
-                    if len(child) >= 6:
+                    if child.strip() and not _is_placeholder_token(child):
                         literals.add(child)
             _collect_config_literals(child, literals, secret_context=secret_context or bool(_SECRET_KEY_RE.match(key)))
         return
@@ -274,7 +422,7 @@ def _collect_config_literals(value: object, literals: set[str], *, secret_contex
         return
     if _ENV_REF_RE.fullmatch(value) is not None or _FILE_REF_RE.search(value):
         return
-    if secret_context and len(value) >= 6:
+    if secret_context and value.strip() and not _is_placeholder_token(value):
         literals.add(value)
     if _contains_private_path(value) or _contains_token(value):
         if len(value) <= 300:
@@ -1005,6 +1153,9 @@ def _parse_frontmatter_entry(line: str, target: dict[str, str], label: str) -> N
 
 def _read_host_config(host_config_dir: Path) -> dict[str, Any]:
     candidates = (host_config_dir / "opencode.jsonc", host_config_dir / "opencode.json")
+    for candidate in candidates:
+        if candidate.is_symlink():
+            raise ProfileSnapshotError("host OpenCode config must be a regular file")
     path = next((candidate for candidate in candidates if candidate.is_file()), None)
     if path is None:
         raise ProfileSnapshotError("host OpenCode config not found (opencode.jsonc or opencode.json)")
@@ -1032,10 +1183,10 @@ def _collect_agent_files(
 ) -> dict[str, bytes]:
     agents_dir = config_dir / "agents"
     files: dict[str, bytes] = {}
-    if not agents_dir.is_dir():
-        return files
     if agents_dir.is_symlink():
         raise ProfileSnapshotError("agent root directory escapes allowed roots")
+    if not agents_dir.is_dir():
+        return files
     agents_root = agents_dir.resolve()
     for entry in sorted(agents_dir.iterdir(), key=lambda item: item.name):
         if entry.name.startswith(".") or entry.suffix != ".md":
@@ -1225,6 +1376,7 @@ def import_host_profile(
     allowed_env: frozenset[str] = ALLOWED_SECRET_ENV,
 ) -> ProfileSnapshot:
     home = Path(host_home) if host_home is not None else Path.home()
+    _validate_host_roots(home)
     host_config_dir = home / ".config" / "opencode"
     target = _check_snapshot_destination(Path(destination), home)
     raw_config = _read_host_config(host_config_dir)

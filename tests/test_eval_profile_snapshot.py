@@ -473,6 +473,10 @@ SAFE_RULES_EXAMPLES = (
     "- Never commit `.env`, `credentials.json`, `*.pem`, `*.key` or `id_rsa`.\n"
     "- Placeholders: `sk-...`, `ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`, `{env:OPENCODE_PROVIDER_KEY}`.\n"
     "- Public endpoint: https://example.com/docs\n"
+    '- Code examples: `apiKey: str`, `password: Optional[str]`, `token = os.environ["OPENCODE_PROVIDER_KEY"]`.\n'
+    '- JSON examples: `"apiKey": "string"`, `"apiKey": "{env:OPENCODE_PROVIDER_KEY}"`, '
+    '`"password": "your-password"`.\n'
+    "- Header example: `Authorization: Bearer ${OPENCODE_PROVIDER_KEY}`.\n"
 )
 
 
@@ -1075,3 +1079,223 @@ def test_load_snapshot_rejects_url_credentials_with_recomputed_digest(tmp_path: 
         with pytest.raises(ProfileSnapshotError) as exc:
             load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
         assert "hunter2pass" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("relative", "foreign_name"),
+    [
+        (".config", "foreign-config"),
+        (".config/opencode", "foreign-opencode"),
+        (".agents", "foreign-agents"),
+        (".agents/skills", "foreign-skills"),
+        (".config/opencode/agents", "foreign-agents-dir"),
+        (".config/opencode/skills", "foreign-config-skills"),
+    ],
+)
+def test_import_rejects_symlinks_in_host_directory_chain(tmp_path: Path, relative: str, foreign_name: str) -> None:
+    base = tmp_path / foreign_name
+    host_home = make_host_home(base)
+    source = host_home / relative
+    foreign = base / foreign_name
+    shutil.move(str(source), str(foreign))
+    os.symlink(foreign, source)
+
+    with pytest.raises(ProfileSnapshotError):
+        _import_snapshot(host_home, base / "snapshot")
+
+
+def test_import_rejects_symlinked_host_config_file(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path)
+    config = host_home / ".config/opencode/opencode.jsonc"
+    target = host_home / ".config/opencode/real-config.jsonc"
+    config.rename(target)
+    os.symlink(target, config)
+
+    with pytest.raises(ProfileSnapshotError):
+        _import_snapshot(host_home, tmp_path / "snapshot")
+
+
+URL_WITH_APOSTROPHE_PASSWORD = "https://user:pa'ss@plugins.example.invalid/pkg"
+SHORT_OR_QUOTED_CREDENTIALS = (
+    "apiKey=abc1234",
+    'apiKey="abc1234"',
+    '"apiKey": "short"',
+    '"apiKey":"k7q"',
+    '"api_key": "k7q"',
+    "'client_secret': 'k7q'",
+    'password: "hunter2"',
+)
+
+
+def test_url_credentials_with_apostrophe_are_rejected_in_import_and_load(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "config")
+    _write_host_config(
+        host_home,
+        {
+            "providers": {"zai": {"settings": {"baseURL": "http://127.0.0.1:17321"}}},
+            "plugins": [URL_WITH_APOSTROPHE_PASSWORD],
+            "permissions": [{"action": "read", "resource": URL_WITH_APOSTROPHE_PASSWORD, "effect": "allow"}],
+        },
+    )
+    snapshot = _import_snapshot(host_home, tmp_path / "config-snapshot")
+    texts = _snapshot_texts(snapshot)
+    report = json.dumps(snapshot.to_report_dict(), ensure_ascii=False)
+    for leak in (URL_WITH_APOSTROPHE_PASSWORD, "pa'ss"):
+        assert leak not in texts
+        assert leak not in report
+
+    rules_home = make_host_home(tmp_path / "rules")
+    (rules_home / ".config/opencode/AGENTS.md").write_text(
+        HOST_RULES + f"\n{URL_WITH_APOSTROPHE_PASSWORD}\n", encoding="utf-8"
+    )
+    with pytest.raises(ProfileSnapshotError) as rules_exc:
+        _import_snapshot(rules_home, tmp_path / "rules-snapshot")
+    assert "pa'ss" not in str(rules_exc.value)
+
+    agent_home = make_host_home(tmp_path / "agent")
+    agent = agent_home / ".config/opencode/agents/coder.md"
+    agent.write_text(agent.read_text(encoding="utf-8") + f"\n{URL_WITH_APOSTROPHE_PASSWORD}\n", encoding="utf-8")
+    with pytest.raises(ProfileSnapshotError) as agent_exc:
+        _import_snapshot(agent_home, tmp_path / "agent-snapshot")
+    assert "pa'ss" not in str(agent_exc.value)
+
+    skill_home = make_host_home(tmp_path / "skill")
+    skill = skill_home / ".config/opencode/skills/native-skill/SKILL.md"
+    skill.write_text(skill.read_text(encoding="utf-8") + f"\n{URL_WITH_APOSTROPHE_PASSWORD}\n", encoding="utf-8")
+    skill_snapshot = _import_snapshot(skill_home, tmp_path / "skill-snapshot")
+    assert "native-skill" in skill_snapshot.excluded["skills"]
+    assert URL_WITH_APOSTROPHE_PASSWORD not in _snapshot_texts(skill_snapshot)
+
+    load_home = make_host_home(tmp_path / "load")
+    loaded = _import_snapshot(load_home, tmp_path / "load-snapshot")
+    data = (loaded.config_dir / "skills/skill-one/SKILL.md").read_bytes()
+    _rewrite_snapshot_file(
+        loaded,
+        "skills/skill-one/SKILL.md",
+        data + b"\n" + URL_WITH_APOSTROPHE_PASSWORD.encode("utf-8"),
+    )
+    with pytest.raises(ProfileSnapshotError) as load_exc:
+        load_snapshot(loaded.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+    assert "pa'ss" not in str(load_exc.value)
+
+
+@pytest.mark.parametrize("literal", SHORT_OR_QUOTED_CREDENTIALS)
+def test_import_rejects_short_or_quoted_credentials_in_rules_and_agents(tmp_path: Path, literal: str) -> None:
+    host_home = make_host_home(tmp_path / "rules")
+    (host_home / ".config/opencode/AGENTS.md").write_text(HOST_RULES + f"\n{literal}\n", encoding="utf-8")
+    with pytest.raises(ProfileSnapshotError):
+        _import_snapshot(host_home, tmp_path / "rules-snapshot")
+
+    agent_home = make_host_home(tmp_path / "agent")
+    agent = agent_home / ".config/opencode/agents/coder.md"
+    agent.write_text(agent.read_text(encoding="utf-8") + f"\n{literal}\n", encoding="utf-8")
+    with pytest.raises(ProfileSnapshotError):
+        _import_snapshot(agent_home, tmp_path / "agent-snapshot")
+
+
+@pytest.mark.parametrize("literal", SHORT_OR_QUOTED_CREDENTIALS)
+def test_import_excludes_skills_and_config_values_with_short_or_quoted_credentials(
+    tmp_path: Path, literal: str
+) -> None:
+    host_home = make_host_home(tmp_path / "skill")
+    skill = host_home / ".config/opencode/skills/native-skill/SKILL.md"
+    skill.write_text(skill.read_text(encoding="utf-8") + f"\n{literal}\n", encoding="utf-8")
+    snapshot = _import_snapshot(host_home, tmp_path / "skill-snapshot")
+    assert "native-skill" in snapshot.excluded["skills"]
+    assert literal not in _snapshot_texts(snapshot)
+
+    config_home = make_host_home(tmp_path / "config")
+    _write_host_config(
+        config_home,
+        {
+            "providers": {
+                "zai": {
+                    "settings": {
+                        "baseURL": "http://127.0.0.1:17321",
+                        "description": literal,
+                    }
+                }
+            }
+        },
+    )
+    config_snapshot = _import_snapshot(config_home, tmp_path / "config-snapshot")
+    assert literal not in _snapshot_texts(config_snapshot)
+    assert any("secret value excluded" in item and "description" in item for item in config_snapshot.differences)
+
+
+@pytest.mark.parametrize("literal", SHORT_OR_QUOTED_CREDENTIALS)
+def test_load_snapshot_rejects_short_or_quoted_credentials_with_recomputed_digest(tmp_path: Path, literal: str) -> None:
+    host_home = make_host_home(tmp_path / "host")
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+    _rewrite_snapshot_file(snapshot, "AGENTS.md", (HOST_RULES + f"\n{literal}\n").encode("utf-8"))
+    with pytest.raises(ProfileSnapshotError):
+        load_snapshot(snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+    manifest_snapshot = _import_snapshot(host_home, tmp_path / "manifest-snapshot")
+    manifest = _manifest_dict(manifest_snapshot)
+    differences = list(cast(list[str], manifest["differences"]))
+    differences.append(literal)
+    manifest["differences"] = differences
+    _save_manifest(manifest_snapshot, manifest)
+    with pytest.raises(ProfileSnapshotError):
+        load_snapshot(manifest_snapshot.root, expected_opencode_version=sandbox.OPENCODE_VERSION)
+
+
+@pytest.mark.parametrize(
+    ("config_patch", "short_secret"),
+    [
+        ({"providers": {"zai": {"settings": {"baseURL": "http://127.0.0.1:17321", "apiKey": "k7q"}}}}, "k7q"),
+        ({"providers": {"zai": {"headers": {"x-api": "z9x"}}}}, "z9x"),
+    ],
+)
+def test_import_scans_short_known_secret_values_from_config(
+    tmp_path: Path, config_patch: dict[str, object], short_secret: str
+) -> None:
+    host_home = make_host_home(tmp_path / "permissions")
+    config = dict(config_patch)
+    config["permissions"] = [
+        {"action": "read", "resource": short_secret, "effect": "allow"},
+        {"action": "shell", "resource": f"echo {short_secret} *", "effect": "ask"},
+        {"action": "shell", "resource": "git commit *", "effect": "allow"},
+    ]
+    _write_host_config(host_home, config)
+    snapshot = _import_snapshot(host_home, tmp_path / "permissions-snapshot")
+    texts = _snapshot_texts(snapshot)
+    report = json.dumps(snapshot.to_report_dict(), ensure_ascii=False)
+    assert short_secret not in texts
+    assert short_secret not in report
+    assert all(short_secret not in json.dumps(rule) for rule in snapshot.profile["permissions"])
+    assert {"action": "shell", "resource": "git commit *", "effect": "allow"} in snapshot.profile["permissions"]
+
+    rules_home = make_host_home(tmp_path / "rules")
+    _write_host_config(rules_home, config_patch)
+    (rules_home / ".config/opencode/AGENTS.md").write_text(HOST_RULES + f"\n{short_secret}\n", encoding="utf-8")
+    with pytest.raises(ProfileSnapshotError):
+        _import_snapshot(rules_home, tmp_path / "rules-snapshot")
+
+
+def test_import_real_repo_rules_skills_and_agent_templates_in_synthetic_home(tmp_path: Path) -> None:
+    from aisettings import rules
+
+    repo = Path(__file__).resolve().parents[1]
+    host_home = make_host_home(tmp_path)
+    flat_rules = rules._flat_rules(repo)
+    (host_home / ".config/opencode/AGENTS.md").write_text(flat_rules, encoding="utf-8")
+    agents_dir = host_home / ".config/opencode/agents"
+    templates = sorted((repo / "agents").glob("*/AGENT.md"))
+    assert templates
+    for template in templates:
+        shutil.copyfile(template, agents_dir / f"{template.parent.name}.md")
+    skills_root = host_home / ".agents/skills"
+    repo_skills = sorted(path for path in (repo / "skills").iterdir() if path.is_dir())
+    assert repo_skills
+    for skill in repo_skills:
+        destination = skills_root / skill.name
+        assert not destination.exists()
+        os.symlink(skill, destination)
+
+    snapshot = _import_snapshot(host_home, tmp_path / "snapshot")
+
+    assert set(snapshot.skills) >= {skill.name for skill in repo_skills}
+    assert {"coder", "code-reviewer", "operator"} <= set(snapshot.agents)
+    assert (snapshot.config_dir / "AGENTS.md").read_text(encoding="utf-8") == flat_rules
