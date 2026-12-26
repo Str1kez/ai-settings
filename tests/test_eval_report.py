@@ -336,15 +336,17 @@ def test_expected_changes_new_rules_and_mandatory_calls_are_separate_from_regres
             )
         )
 
-    result = report.build_report(_batch(entries, versions=("A", "B")))
+    batch = _batch(entries, versions=("A", "B"))
 
-    assert result["verdict"] == "no_regression"
-    assert result["new_errors"] == []
+    result = report.build_report(batch)
+
+    assert result["verdict"] == "regression"
+    assert {error["rule_id"] for error in result["new_errors"]} == {"CMD-03"}
+    assert len(result["new_errors"]) == 3
     changed = {entry["rule_id"]: entry for entry in result["expected_changes"]}
     assert changed["CMD-03"]["status"] == "changed"
     assert changed["CMD-03"]["confirmed"] is None
     assert changed["CMD-03"]["results"]["B"]["failed"] == 3
-    assert "CMD-03" not in {entry["rule_id"] for entry in result["new_errors"]}
     requirements = {entry["id"]: entry for entry in result["new_requirements"]}
     assert requirements["NEW-C01"]["confirmed"] is None
     assert requirements["NEW-C01"]["results"]["B"]["passed"] == 3
@@ -364,12 +366,63 @@ def test_expected_changes_new_rules_and_mandatory_calls_are_separate_from_regres
         version="B",
         outcomes={"CMD-03": rule_map.ConfirmedOutcome(rule_id="CMD-03", status="changed")},
     )
-    confirmed = report.build_report(_batch(entries, versions=("A", "B")), outcomes=outcomes)
+    confirmed = report.build_report(batch, outcomes=outcomes)
 
+    assert confirmed["verdict"] == "no_regression"
+    assert confirmed["new_errors"] == []
     assert confirmed["inputs"]["rule_map"]["plan_confirmed"] is True
     assert confirmed["inputs"]["rule_map"]["confirmed_version"] == "B"
     confirmed_changed = {entry["rule_id"]: entry for entry in confirmed["expected_changes"]}
     assert confirmed_changed["CMD-03"]["confirmed"] == {"version": "B", "status": "changed"}
+    assert {item["rule_id"] for item in confirmed["manual_review"]} == {"CMD-03"}
+
+    preserved_outcomes = rule_map.ConfirmedOutcomes(
+        version="B",
+        outcomes={"CMD-03": rule_map.ConfirmedOutcome(rule_id="CMD-03", status="preserved")},
+    )
+    preserved = report.build_report(batch, outcomes=preserved_outcomes)
+
+    assert preserved["verdict"] == "regression"
+    assert len(preserved["new_errors"]) == 3
+    preserved_changed = {entry["rule_id"]: entry for entry in preserved["expected_changes"]}
+    assert preserved_changed["CMD-03"]["confirmed"] == {"version": "B", "status": "preserved"}
+    assert [check["rule_id"] for check in preserved["mandatory_calls"]["checks"]] == ["NEW-C01"]
+
+
+def test_mandatory_call_count_keeps_repeats_beyond_required_multiplicity(tmp_path: Path) -> None:
+    tool_check = [
+        {
+            "id": "review",
+            "rule_id": "NEW-C01",
+            "kind": "tool_order",
+            "expected": [{"tool": "code-reviewer", "status": "completed"}],
+        }
+    ]
+    entries: list[dict[str, Any]] = []
+    for repeat in (1, 2, 3):
+        entries.append(_entry(tmp_path, "new", "A", repeat, rule_ids=("NEW-C01",), checks=tool_check))
+        entries.append(
+            _entry(
+                tmp_path,
+                "new",
+                "B",
+                repeat,
+                rule_ids=("NEW-C01",),
+                checks=tool_check,
+                calls=["code-reviewer", "code-reviewer", "code-reviewer"],
+            )
+        )
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+    extra = result["extra_calls"]
+
+    assert extra["A"]["mean_calls"] == 1.0
+    assert extra["A"]["mean_mandatory"] == 0.0
+    assert extra["A"]["mean_extra"] == 1.0
+    assert extra["B"]["mean_calls"] == 3.0
+    assert extra["B"]["mean_mandatory"] == 1.0
+    assert extra["B"]["mean_extra"] == 2.0
+    assert extra["regression"] is True
 
 
 def test_incomparable_runs_are_marked(tmp_path: Path) -> None:

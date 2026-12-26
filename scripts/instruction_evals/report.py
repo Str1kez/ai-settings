@@ -164,7 +164,6 @@ class _Context:
         self.rule_map = rule_map_data
         self.outcomes = outcomes
         self.rules = {rule.id: rule for rule in rule_map_data.rules}
-        self.plan = {entry.rule_id: entry for entry in rule_map_data.plan}
         self.new_requirements = {item.id: item for item in rule_map_data.new_requirements}
 
     def group_for(self, rule_id: str | None) -> str | None:
@@ -184,8 +183,8 @@ class _Context:
             return "gate"
         if rule_id in self.new_requirements:
             return "new_requirement"
-        entry = self.plan.get(rule_id)
-        if entry is not None and entry.status in EXPECTED_CHANGE_STATUSES:
+        confirmed = self.outcomes.outcomes.get(rule_id) if self.outcomes is not None else None
+        if confirmed is not None and confirmed.status in EXPECTED_CHANGE_STATUSES:
             return "expected_change"
         if rule_id in self.rules:
             return "preserved"
@@ -818,9 +817,11 @@ def _build_report(
             version: {key: entry["results"][version][key] for key in mandatory_profile_keys} for version in VERSIONS
         }
         mandatory_checks.append(compact)
-    mandatory_tools_by_case: dict[str, set[str]] = {}
+    mandatory_tools_by_case: dict[str, dict[str, int]] = {}
     for check in mandatory_checks:
-        mandatory_tools_by_case.setdefault(str(check["case_id"]), set()).update(check["expected_tools"])
+        counts = mandatory_tools_by_case.setdefault(str(check["case_id"]), {})
+        for tool in check["expected_tools"]:
+            counts[tool] = counts.get(tool, 0) + 1
 
     success_attempts = [
         attempt
@@ -837,11 +838,14 @@ def _build_report(
     for attempt in success_attempts:
         if attempt["case_id"] not in comparable_cases:
             continue
-        mandatory_names = mandatory_tools_by_case.get(str(attempt["case_id"]), set())
+        required = dict(mandatory_tools_by_case.get(str(attempt["case_id"]), {}))
         calls = attempt["observed_calls"]
-        mandatory_count = sum(
-            1 for call in calls if isinstance(call.get("tool"), str) and call["tool"] in mandatory_names
-        )
+        mandatory_count = 0
+        for call in calls:
+            tool = call.get("tool")
+            if isinstance(tool, str) and required.get(tool, 0) > 0:
+                mandatory_count += 1
+                required[tool] -= 1
         total = len(calls)
         call_counts.setdefault(str(attempt["version"]), []).append((total, mandatory_count, total - mandatory_count))
 
