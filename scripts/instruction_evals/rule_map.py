@@ -1,12 +1,14 @@
 """Rule map of the global rules version A and the planned fate of each rule.
 
 The map is plain data:
-- ``data/rule_map/rules_a.json`` lists every requirement of the installed
-  global rules version A: stable ID, source version and place, group,
-  observable behaviour, and a scenario or a manual check.
+- ``data/rule_map/rules_a.json`` lists every requirement of the global rules
+  version A: stable ID, source version and place, group, scope, observable
+  behaviour, and a scenario or a manual check. Rules without ``scope`` are
+  installed; ``"scope": "optional"`` marks rules from files loaded on demand
+  (``docs/ai/ml.md``), which are not part of the flat AGENTS.md context.
 - ``data/rule_map/rules_a_baseline.json`` is the independent list of A rule
-  IDs and the A version they belong to. It catches a requirement removed from
-  both rules_a.json and plan_b.json at once.
+  IDs per scope and the A version they belong to. It catches a requirement
+  removed from both rules_a.json and plan_b.json at once.
 - ``data/rule_map/plan_b.json`` records the planned destination and status of
   each A rule in the new version plus requirements that A never had. A plan is
   not a result: confirmed outcomes are loaded from a separate file.
@@ -32,6 +34,10 @@ PLAN_FILE = "plan_b.json"
 STATUSES = ("preserved", "merged", "moved", "removed", "changed")
 STAGES = ("B", "C", "D")
 CHECK_TYPES = ("scenario", "manual")
+SCOPE_INSTALLED = "installed"
+SCOPE_OPTIONAL = "optional"
+SCOPES = (SCOPE_INSTALLED, SCOPE_OPTIONAL)
+SCOPE_ALL = "all"
 GAP_SCENARIO_NOT_LINKED = "scenario_not_linked"
 GAP_MANUAL_ONLY = "manual_only"
 
@@ -55,6 +61,7 @@ class RuleCheck:
 class Rule:
     id: str
     group: str
+    scope: str
     behavior: str
     source: RuleSource
     check: RuleCheck
@@ -96,6 +103,7 @@ class RuleBaseline:
     version: str
     package_version: str
     rule_ids: tuple[str, ...]
+    optional_rule_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,6 +135,7 @@ class ConfirmedOutcomes:
 @dataclass(frozen=True)
 class CoverageGap:
     rule_id: str
+    scope: str
     group: str
     reason: str
     check_type: str
@@ -158,6 +167,7 @@ def _rule_from_dict(raw: dict[str, Any]) -> Rule:
     return Rule(
         id=_text(raw.get("id")),
         group=_text(raw.get("group")),
+        scope=_text(raw.get("scope")) or SCOPE_INSTALLED,
         behavior=_text(raw.get("behavior")),
         source=RuleSource(
             version=_text(source_dict.get("version")),
@@ -226,14 +236,17 @@ def _dict_list(document: dict[str, Any], key: str) -> list[dict[str, Any]]:
 def _load_baseline(data_dir: Path) -> RuleBaseline:
     path = data_dir / BASELINE_FILE
     if not path.exists():
-        return RuleBaseline(version="", package_version="", rule_ids=())
+        return RuleBaseline(version="", package_version="", rule_ids=(), optional_rule_ids=())
     document = _read_json(path)
     raw_ids = document.get("rule_ids")
     rule_ids = tuple(_text(item) for item in raw_ids) if isinstance(raw_ids, list) else ()
+    raw_optional = document.get("optional_rule_ids")
+    optional_rule_ids = tuple(_text(item) for item in raw_optional) if isinstance(raw_optional, list) else ()
     return RuleBaseline(
         version=_text(document.get("version")),
         package_version=_text(document.get("package_version")),
         rule_ids=rule_ids,
+        optional_rule_ids=optional_rule_ids,
     )
 
 
@@ -305,6 +318,8 @@ def _validate_rules(rule_map_data: RuleMap) -> list[str]:
             errors.append(f"duplicate id: {rule.id}")
         seen.add(rule.id)
         context = f"rule {rule.id}"
+        if rule.scope not in SCOPES:
+            errors.append(f"{context}: unknown scope {rule.scope!r}")
         if rule.group not in rule_map_data.groups:
             errors.append(f"{context}: unknown group {rule.group!r}")
         if rule.source.version != rule_map_data.version:
@@ -361,23 +376,38 @@ def _validate_baseline(rule_map_data: RuleMap) -> list[str]:
             f"baseline package version {baseline.package_version!r}"
             f" != map package version {rule_map_data.package_version!r}"
         )
-    if not baseline.rule_ids:
+    if not baseline.rule_ids and not baseline.optional_rule_ids:
         errors.append("baseline has no rule ids")
 
-    baseline_ids: set[str] = set()
-    for rule_id in baseline.rule_ids:
-        if not rule_id:
-            errors.append("baseline has empty rule id")
-            continue
-        if rule_id in baseline_ids:
-            errors.append(f"duplicate baseline id: {rule_id}")
-        baseline_ids.add(rule_id)
+    baseline_installed: set[str] = set()
+    baseline_optional: set[str] = set()
+    for scope, rule_ids, target in (
+        (SCOPE_INSTALLED, baseline.rule_ids, baseline_installed),
+        (SCOPE_OPTIONAL, baseline.optional_rule_ids, baseline_optional),
+    ):
+        for rule_id in rule_ids:
+            if not rule_id:
+                errors.append(f"baseline has empty {scope} rule id")
+                continue
+            if rule_id in baseline_installed or rule_id in baseline_optional:
+                errors.append(f"duplicate baseline id: {rule_id}")
+            target.add(rule_id)
 
-    map_ids = {rule.id for rule in rule_map_data.rules if rule.id}
+    map_installed = {rule.id for rule in rule_map_data.rules if rule.id and rule.scope == SCOPE_INSTALLED}
+    map_optional = {rule.id for rule in rule_map_data.rules if rule.id and rule.scope == SCOPE_OPTIONAL}
+    baseline_ids = baseline_installed | baseline_optional
+    map_ids = map_installed | map_optional
+
+    for rule_id in sorted(baseline_installed & map_optional):
+        errors.append(f"scope mismatch: {rule_id} is installed in baseline but optional in the map")
+    for rule_id in sorted(baseline_optional & map_installed):
+        errors.append(f"scope mismatch: {rule_id} is optional in baseline but installed in the map")
     for rule_id in sorted(baseline_ids - map_ids):
-        errors.append(f"missing original rule: {rule_id} is absent from the map")
+        kind = "original" if rule_id in baseline_installed else "optional"
+        errors.append(f"missing {kind} rule: {rule_id} is absent from the map")
     for rule_id in sorted(map_ids - baseline_ids):
-        errors.append(f"rule not in baseline: {rule_id}")
+        suffix = " (optional)" if rule_id in map_optional else ""
+        errors.append(f"rule not in baseline: {rule_id}{suffix}")
     return errors
 
 
@@ -485,11 +515,28 @@ def validate_rule_map(rule_map_data: RuleMap, outcomes: ConfirmedOutcomes | None
     return errors
 
 
-def coverage_gaps(rule_map_data: RuleMap, covered_rule_ids: set[str] | None = None) -> list[CoverageGap]:
-    """Rules of A that no scenario covers yet. Manual-only rules stay gaps."""
+def _rules_in_scope(rule_map_data: RuleMap, scope: str) -> tuple[Rule, ...]:
+    if scope == SCOPE_ALL:
+        return rule_map_data.rules
+    if scope not in SCOPES:
+        raise ValueError(f"unknown scope: {scope!r}")
+    return tuple(rule for rule in rule_map_data.rules if rule.scope == scope)
+
+
+def coverage_gaps(
+    rule_map_data: RuleMap,
+    covered_rule_ids: set[str] | None = None,
+    *,
+    scope: str = SCOPE_INSTALLED,
+) -> list[CoverageGap]:
+    """Rules of A in the requested scope that no scenario covers yet.
+
+    Installed rules are the default; optional rules are reported only when
+    asked for, and ``scope="all"`` combines both. Manual-only rules stay gaps.
+    """
     covered = covered_rule_ids or set()
     gaps: list[CoverageGap] = []
-    for rule in rule_map_data.rules:
+    for rule in _rules_in_scope(rule_map_data, scope):
         if rule.id in covered:
             continue
         if rule.check.type == "manual":
@@ -501,6 +548,7 @@ def coverage_gaps(rule_map_data: RuleMap, covered_rule_ids: set[str] | None = No
         gaps.append(
             CoverageGap(
                 rule_id=rule.id,
+                scope=rule.scope,
                 group=rule.group,
                 reason=reason,
                 check_type=rule.check.type,
@@ -508,6 +556,20 @@ def coverage_gaps(rule_map_data: RuleMap, covered_rule_ids: set[str] | None = No
             )
         )
     return gaps
+
+
+def verify_installed_anchors(rule_map_data: RuleMap, agents_text: str) -> list[str]:
+    """Installed rule IDs whose anchor is absent from the passed flat AGENTS.md text.
+
+    The text is always passed explicitly: the function never reads the host
+    file itself. Optional rules are not expected in the flat file and are
+    skipped.
+    """
+    return [
+        rule.id
+        for rule in rule_map_data.rules
+        if rule.scope == SCOPE_INSTALLED and rule.source.anchor not in agents_text
+    ]
 
 
 def _check_to_dict(check: RuleCheck) -> dict[str, str]:
@@ -541,6 +603,14 @@ def _plan_to_dict(entry: PlanEntry | None) -> dict[str, Any] | None:
     }
 
 
+def _rules_by_scope(rule_map_data: RuleMap) -> dict[str, int]:
+    counts = {scope: 0 for scope in SCOPES}
+    for rule in rule_map_data.rules:
+        if rule.scope in counts:
+            counts[rule.scope] += 1
+    return counts
+
+
 def build_report(rule_map_data: RuleMap, outcomes: ConfirmedOutcomes | None = None) -> dict[str, Any]:
     """Plan and confirmed outcomes side by side; they never replace each other."""
     plan_by_id = {entry.rule_id: entry for entry in rule_map_data.plan}
@@ -552,6 +622,7 @@ def build_report(rule_map_data: RuleMap, outcomes: ConfirmedOutcomes | None = No
         rules_report.append(
             {
                 "id": rule.id,
+                "scope": rule.scope,
                 "group": rule.group,
                 "behavior": rule.behavior,
                 "source": {
@@ -569,6 +640,7 @@ def build_report(rule_map_data: RuleMap, outcomes: ConfirmedOutcomes | None = No
         "version": rule_map_data.version,
         "target_version": rule_map_data.target_version,
         "confirmed_version": outcomes.version if outcomes is not None else None,
+        "rules_by_scope": _rules_by_scope(rule_map_data),
         "rules": rules_report,
         "new_requirements": [
             {
@@ -597,17 +669,24 @@ def build_summary(rule_map_data: RuleMap, outcomes: ConfirmedOutcomes | None = N
     for entry in rule_map_data.plan:
         for change in entry.later:
             later_stages[change.stage] = later_stages.get(change.stage, 0) + 1
-    gaps = coverage_gaps(rule_map_data, set(outcomes.outcomes) if outcomes else set())
+    covered = set(outcomes.outcomes) if outcomes else set()
+    gaps = coverage_gaps(rule_map_data, covered, scope=SCOPE_ALL)
+    gaps_by_scope = {scope: 0 for scope in SCOPES}
+    for gap in gaps:
+        if gap.scope in gaps_by_scope:
+            gaps_by_scope[gap.scope] += 1
     return {
         "version": rule_map_data.version,
         "target_version": rule_map_data.target_version,
         "confirmed_version": outcomes.version if outcomes is not None else None,
         "rules": len(rule_map_data.rules),
+        "rules_by_scope": _rules_by_scope(rule_map_data),
         "by_group": dict(sorted(by_group.items())),
         "plan_by_status": dict(sorted(by_status.items())),
         "later_changes_by_stage": dict(sorted(later_stages.items())),
         "new_requirements": len(rule_map_data.new_requirements),
         "coverage_gaps": len(gaps),
+        "coverage_gaps_by_scope": gaps_by_scope,
     }
 
 
@@ -637,11 +716,14 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     if errors:
         _print_errors(errors)
         return 1
+    by_scope = _rules_by_scope(rule_map_data)
     print(
         json.dumps(
             {
                 "ok": True,
                 "rules": len(rule_map_data.rules),
+                "installed": by_scope[SCOPE_INSTALLED],
+                "optional": by_scope[SCOPE_OPTIONAL],
                 "plan": len(rule_map_data.plan),
                 "new_requirements": len(rule_map_data.new_requirements),
             },
@@ -653,10 +735,11 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _cmd_gaps(args: argparse.Namespace) -> int:
     rule_map_data = load_rule_map(args.data)
-    gaps = coverage_gaps(rule_map_data, _covered_ids(args))
+    gaps = coverage_gaps(rule_map_data, _covered_ids(args), scope=args.scope)
     payload = [
         {
             "rule_id": gap.rule_id,
+            "scope": gap.scope,
             "group": gap.group,
             "reason": gap.reason,
             "check_type": gap.check_type,
@@ -666,6 +749,26 @@ def _cmd_gaps(args: argparse.Namespace) -> int:
     ]
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
+
+
+def _cmd_verify_installed(args: argparse.Namespace) -> int:
+    rule_map_data = load_rule_map(args.data)
+    agents_text = Path(args.agents_file).read_text(encoding="utf-8")
+    installed = _rules_in_scope(rule_map_data, SCOPE_INSTALLED)
+    missing = verify_installed_anchors(rule_map_data, agents_text)
+    print(
+        json.dumps(
+            {
+                "ok": not missing,
+                "scope": SCOPE_INSTALLED,
+                "checked": len(installed),
+                "found": len(installed) - len(missing),
+                "missing": missing,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 1 if missing else 0
 
 
 def _cmd_show(args: argparse.Namespace) -> int:
@@ -706,7 +809,14 @@ def _parser() -> argparse.ArgumentParser:
     gaps = sub.add_parser("gaps", help="list A rules that no scenario covers")
     gaps.add_argument("--covered-file", help="JSON list of rule IDs covered by scenarios")
     gaps.add_argument("--covered-id", action="append", help="a covered rule ID; repeatable")
+    gaps.add_argument("--scope", choices=(*SCOPES, SCOPE_ALL), default=SCOPE_INSTALLED, help="rule scope")
     gaps.set_defaults(func=_cmd_gaps)
+
+    verify_installed = sub.add_parser(
+        "verify-installed", help="check installed anchors against an explicitly passed flat AGENTS.md"
+    )
+    verify_installed.add_argument("--agents-file", required=True, help="path to the flat installed AGENTS.md")
+    verify_installed.set_defaults(func=_cmd_verify_installed)
 
     show = sub.add_parser("show", help="show one rule with plan and confirmed outcome")
     show.add_argument("rule_id")

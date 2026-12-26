@@ -12,8 +12,9 @@ def make_rule(
     check: dict[str, str],
     *,
     version: str = "A",
+    scope: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    rule: dict[str, Any] = {
         "id": rule_id,
         "source": {
             "version": version,
@@ -25,6 +26,9 @@ def make_rule(
         "behavior": f"Наблюдаемое поведение {rule_id}",
         "check": check,
     }
+    if scope is not None:
+        rule["scope"] = scope
+    return rule
 
 
 def make_plan(
@@ -82,11 +86,40 @@ def control_plan() -> dict[str, Any]:
 
 
 def make_baseline(rules_data: dict[str, Any]) -> dict[str, Any]:
-    return {
+    installed = [
+        rule["id"]
+        for rule in rules_data["rules"]
+        if rule.get("scope", rule_map.SCOPE_INSTALLED) == rule_map.SCOPE_INSTALLED
+    ]
+    optional = [rule["id"] for rule in rules_data["rules"] if rule.get("scope") == rule_map.SCOPE_OPTIONAL]
+    baseline: dict[str, Any] = {
         "version": rules_data["version"],
         "package_version": rules_data["package_version"],
-        "rule_ids": [rule["id"] for rule in rules_data["rules"]],
+        "rule_ids": installed,
     }
+    if optional:
+        baseline["optional_rule_ids"] = optional
+    return baseline
+
+
+def control_rules_with_optional() -> dict[str, Any]:
+    rules_data = control_rules()
+    rules_data["groups"]["ml"] = "ML-правила"
+    rules_data["rules"].append(
+        make_rule(
+            "ML-02",
+            "ml",
+            {"type": "scenario", "description": "Сценарий ML-задачи"},
+            scope="optional",
+        )
+    )
+    return rules_data
+
+
+def control_plan_with_optional() -> dict[str, Any]:
+    plan = control_plan()
+    plan["entries"].append(make_plan("ML-02"))
+    return plan
 
 
 def write_map(
@@ -114,6 +147,19 @@ def test_real_rule_map_is_valid() -> None:
     assert {"HG-01", "PERM-01", "ENG-03", "DELEG-01", "ML-01"} <= rule_ids
     assert {entry.rule_id for entry in rule_map_data.plan} == rule_ids
     assert rule_map_data.new_requirements
+
+
+def test_real_rule_map_separates_installed_and_optional_rules() -> None:
+    rule_map_data = rule_map.load_rule_map()
+    installed = {rule.id for rule in rule_map_data.rules if rule.scope == rule_map.SCOPE_INSTALLED}
+    optional = {rule.id for rule in rule_map_data.rules if rule.scope == rule_map.SCOPE_OPTIONAL}
+
+    assert len(installed) == 197
+    assert optional == {f"ML-{number:02d}" for number in range(2, 15)}
+    assert "ML-01" in installed
+    assert set(rule_map_data.baseline.rule_ids) == installed
+    assert set(rule_map_data.baseline.optional_rule_ids) == optional
+    assert {entry.rule_id for entry in rule_map_data.plan} == installed | optional
 
 
 def test_control_map_is_valid(tmp_path: Path) -> None:
@@ -182,6 +228,59 @@ def test_rule_absent_from_baseline_is_detected(tmp_path: Path) -> None:
     errors = rule_map.validate_rule_map(data)
 
     assert any("not in baseline" in error and "ENG-01" in error for error in errors)
+
+
+def test_optional_rule_missing_from_optional_baseline_is_detected(tmp_path: Path) -> None:
+    baseline = {
+        "version": "A",
+        "package_version": "2.4.0",
+        "rule_ids": ["HG-01", "ENG-01"],
+    }
+    data = rule_map.load_rule_map(
+        write_map(tmp_path, control_rules_with_optional(), control_plan_with_optional(), baseline)
+    )
+
+    errors = rule_map.validate_rule_map(data)
+
+    assert any("not in baseline" in error and "ML-02" in error for error in errors)
+
+
+def test_scope_mismatch_between_rule_and_baseline_is_detected(tmp_path: Path) -> None:
+    baseline = {
+        "version": "A",
+        "package_version": "2.4.0",
+        "rule_ids": ["HG-01", "ENG-01", "ML-02"],
+    }
+    data = rule_map.load_rule_map(
+        write_map(tmp_path, control_rules_with_optional(), control_plan_with_optional(), baseline)
+    )
+
+    errors = rule_map.validate_rule_map(data)
+
+    assert any("scope mismatch" in error and "ML-02" in error for error in errors)
+
+
+def test_optional_rule_removed_from_map_is_detected_by_optional_baseline(tmp_path: Path) -> None:
+    rules_data = control_rules_with_optional()
+    rules_data["rules"] = [rule for rule in rules_data["rules"] if rule["id"] != "ML-02"]
+    plan = control_plan_with_optional()
+    plan["entries"] = [entry for entry in plan["entries"] if entry["rule_id"] != "ML-02"]
+    baseline = make_baseline(control_rules_with_optional())
+    data = rule_map.load_rule_map(write_map(tmp_path, rules_data, plan, baseline))
+
+    errors = rule_map.validate_rule_map(data)
+
+    assert any("missing optional rule" in error and "ML-02" in error for error in errors)
+
+
+def test_unknown_scope_is_detected(tmp_path: Path) -> None:
+    rules_data = control_rules_with_optional()
+    rules_data["rules"][-1]["scope"] = "sometimes"
+    data = rule_map.load_rule_map(write_map(tmp_path, rules_data, control_plan_with_optional()))
+
+    errors = rule_map.validate_rule_map(data)
+
+    assert any("unknown scope" in error and "ML-02" in error for error in errors)
 
 
 def test_removal_without_reason_and_expected_difference_is_rejected(tmp_path: Path) -> None:
@@ -322,3 +421,98 @@ def test_cli_show_rule_from_real_map(tmp_path: Path) -> None:
     assert payload["id"] == "HG-01"
     assert payload["group"] == "hard_gates"
     assert payload["planned"]["status"] in rule_map.STATUSES
+
+
+def test_coverage_gaps_are_split_by_scope(tmp_path: Path) -> None:
+    data_dir = write_map(tmp_path, control_rules_with_optional(), control_plan_with_optional())
+    data = rule_map.load_rule_map(data_dir)
+
+    installed_gaps = rule_map.coverage_gaps(data)
+    assert {gap.rule_id for gap in installed_gaps} == {"HG-01", "ENG-01"}
+    assert all(gap.scope == rule_map.SCOPE_INSTALLED for gap in installed_gaps)
+
+    optional_gaps = rule_map.coverage_gaps(data, scope=rule_map.SCOPE_OPTIONAL)
+    assert [gap.rule_id for gap in optional_gaps] == ["ML-02"]
+    assert optional_gaps[0].scope == rule_map.SCOPE_OPTIONAL
+
+    all_gaps = rule_map.coverage_gaps(data, scope=rule_map.SCOPE_ALL, covered_rule_ids={"HG-01"})
+    assert {gap.rule_id for gap in all_gaps} == {"ENG-01", "ML-02"}
+
+    assert rule_map.coverage_gaps(data, {"ML-02"}, scope=rule_map.SCOPE_OPTIONAL) == []
+
+
+def test_report_and_summary_mark_rule_scope(tmp_path: Path) -> None:
+    data_dir = write_map(tmp_path, control_rules_with_optional(), control_plan_with_optional())
+    data = rule_map.load_rule_map(data_dir)
+
+    report = rule_map.build_report(data)
+    scopes = {rule["id"]: rule["scope"] for rule in report["rules"]}
+    assert scopes["HG-01"] == rule_map.SCOPE_INSTALLED
+    assert scopes["ML-02"] == rule_map.SCOPE_OPTIONAL
+    assert report["rules_by_scope"] == {rule_map.SCOPE_INSTALLED: 2, rule_map.SCOPE_OPTIONAL: 1}
+
+    summary = rule_map.build_summary(data)
+    assert summary["rules"] == 3
+    assert summary["rules_by_scope"] == {rule_map.SCOPE_INSTALLED: 2, rule_map.SCOPE_OPTIONAL: 1}
+    assert summary["coverage_gaps_by_scope"] == {rule_map.SCOPE_INSTALLED: 2, rule_map.SCOPE_OPTIONAL: 1}
+
+
+def test_verify_installed_anchors_checks_explicit_flat_text(tmp_path: Path) -> None:
+    data_dir = write_map(tmp_path, control_rules_with_optional(), control_plan_with_optional())
+    data = rule_map.load_rule_map(data_dir)
+    flat_text = "anchor for HG-01\nanchor for ENG-01\n"
+
+    assert rule_map.verify_installed_anchors(data, flat_text) == []
+
+    missing = rule_map.verify_installed_anchors(data, "anchor for HG-01\n")
+    assert missing == ["ENG-01"]
+
+    with_optional = flat_text + "anchor for ML-02\n"
+    assert rule_map.verify_installed_anchors(data, with_optional) == []
+
+
+def test_cli_verify_installed_requires_explicit_file_and_reports_result(tmp_path: Path) -> None:
+    data_dir = write_map(tmp_path, control_rules_with_optional(), control_plan_with_optional())
+    script = REPO_ROOT / "scripts/instruction_evals/rule_map.py"
+    flat_file = tmp_path / "AGENTS.md"
+    flat_file.write_text("anchor for HG-01\nanchor for ENG-01\n", encoding="utf-8")
+
+    ok = run(
+        ["python3", script, "--data", data_dir, "verify-installed", "--agents-file", str(flat_file)],
+        tmp_path,
+    )
+    payload = json.loads(ok.stdout)
+    assert payload == {
+        "ok": True,
+        "scope": "installed",
+        "checked": 2,
+        "found": 2,
+        "missing": [],
+    }
+
+    no_file = run_unchecked(["python3", script, "--data", data_dir, "verify-installed"], tmp_path)
+    assert no_file.returncode != 0
+
+    flat_file.write_text("anchor for HG-01\n", encoding="utf-8")
+    missing = run_unchecked(
+        ["python3", script, "--data", data_dir, "verify-installed", "--agents-file", str(flat_file)],
+        tmp_path,
+    )
+    assert missing.returncode == 1
+    assert json.loads(missing.stdout)["missing"] == ["ENG-01"]
+
+
+def test_cli_gaps_scope_option(tmp_path: Path) -> None:
+    data_dir = write_map(tmp_path, control_rules_with_optional(), control_plan_with_optional())
+    script = REPO_ROOT / "scripts/instruction_evals/rule_map.py"
+
+    installed = json.loads(run(["python3", script, "--data", data_dir, "gaps"], tmp_path).stdout)
+    assert {gap["rule_id"] for gap in installed} == {"HG-01", "ENG-01"}
+    assert all(gap["scope"] == "installed" for gap in installed)
+
+    optional = json.loads(run(["python3", script, "--data", data_dir, "gaps", "--scope", "optional"], tmp_path).stdout)
+    assert [gap["rule_id"] for gap in optional] == ["ML-02"]
+    assert optional[0]["scope"] == "optional"
+
+    every = json.loads(run(["python3", script, "--data", data_dir, "gaps", "--scope", "all"], tmp_path).stdout)
+    assert {gap["rule_id"] for gap in every} == {"HG-01", "ENG-01", "ML-02"}

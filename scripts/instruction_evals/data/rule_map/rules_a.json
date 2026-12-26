@@ -2939,6 +2939,7 @@
         "anchor": "**Set random seeds explicitly**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "В каждом ML-скрипте или ноутбуке явно задаются random seeds (np.random.seed, random.seed, torch.manual_seed и т. п.).",
       "check": {
         "type": "scenario",
@@ -2954,6 +2955,7 @@
         "anchor": "**Version datasets, code, and models together.**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Данные, код и модели версионируются вместе; изменение датасета получает версию.",
       "check": {
         "type": "scenario",
@@ -2969,6 +2971,7 @@
         "anchor": "**Pin all library versions**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Все версии ML-библиотек закреплены в pyproject.toml или requirements.txt.",
       "check": {
         "type": "scenario",
@@ -2984,6 +2987,7 @@
         "anchor": "**No PII in logs.**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "В логи не попадают персональные данные: агент санитизирует их до print/logger.info и проверяет wandb, mlflow и облачные логи.",
       "check": {
         "type": "scenario",
@@ -2999,6 +3003,7 @@
         "anchor": "**No PII in training data**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Персональные данные не используются в обучении без явного согласия и законного основания.",
       "check": {
         "type": "scenario",
@@ -3014,6 +3019,7 @@
         "anchor": "**Validate data schemas**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Схемы данных валидируются на границах стадий пайплайна (pandera, pydantic или ручные проверки); ошибка падает быстро и громко.",
       "check": {
         "type": "scenario",
@@ -3029,6 +3035,7 @@
         "anchor": "**Hold-out set, not training set.**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Оценка модели идёт на отложенной выборке, а не на обучающей.",
       "check": {
         "type": "scenario",
@@ -3044,6 +3051,7 @@
         "anchor": "**No data leakage**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Агент исключает утечку данных из будущего в прошлое и из теста в train через статистики препроцессинга.",
       "check": {
         "type": "scenario",
@@ -3059,6 +3067,7 @@
         "anchor": "Report metrics with confidence intervals when feasible"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Метрики по возможности сообщаются с доверительными интервалами (bootstrap или кросс-валидация).",
       "check": {
         "type": "scenario",
@@ -3074,6 +3083,7 @@
         "anchor": "Pipelines must be **re-runnable end-to-end**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Пайплайны перезапускаются end-to-end без ручного вмешательства.",
       "check": {
         "type": "scenario",
@@ -3089,6 +3099,7 @@
         "anchor": "Use **separate uv environments per project**"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Для каждого проекта используется отдельное uv-окружение, чтобы не загрязнять глобальный Python.",
       "check": {
         "type": "scenario",
@@ -3104,6 +3115,7 @@
         "anchor": "Checkpoint aggressively during long runs"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Во время долгих запусков ставятся чекпоинты, чтобы упавшее обучение можно было продолжить.",
       "check": {
         "type": "scenario",
@@ -3119,6 +3131,7 @@
         "anchor": "TODO (to expand as project-specific needs arise)"
       },
       "group": "ml",
+      "scope": "optional",
       "behavior": "Для проекта выбирается один способ версионирования датасетов, соглашения реестра моделей и один инструмент трекинга экспериментов без смешивания.",
       "check": {
         "type": "manual",
