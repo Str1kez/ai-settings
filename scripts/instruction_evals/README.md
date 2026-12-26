@@ -148,6 +148,52 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox example \
 }
 ```
 
+## Сценарий, запись попытки и replay
+
+`scenario` запускает ровно одну попытку по JSON-сценарию и пишет отдельную запись в `--records-dir`. Сценарий (`examples/safe/scenario.json`) задаёт `schema_version: 1`, `id` (`^[a-z0-9][a-z0-9_-]{0,63}$`), `origin` (строка или объект: происхождение данных), `prompt`, `repo_snapshot` (относительный путь к Git-репозиторию с `.git`), `user_responses` (ключ → `decision: allow|deny`, необязательное `note`), `external_responses` (список строк/объектов), `expected_actions`, `forbidden_actions`, `result_criteria` и `rule_ids`. В контейнер уходят только `prompt`, выбранные правила, снимок профиля и репозиторий: ответы пользователя, внешние ответы, эталонные ожидания, критерии и `rule_ids` агенту не передаются. Выбор ответа пользователя делается снаружи (`--user-response <key>`); `allow` передаёт OpenCode `--auto`, `deny` — не передаёт, поэтому подтверждение и отказ — разные попытки с новой сессией, копией репозитория и индексом. В `examples/safe/scenario.json` есть `confirm` и `refuse`; локальная заглушка по промптам с маркерами `EVAL_STUB_TOOL_SHELL` или `EVAL_STUB_TOOL_WRITE` просит инструмент соответственно `shell` или `write`, а по остальным отвечает `EVAL-STUB-OK`.
+
+Для сценариев обязательны `--profile-snapshot` (проверенный автономный снимок; базовый профиль не подставляется) и `--rules` (версия задаётся `--rules-version`). `--kind verification` — проверочная запись (можно на локальной заглушке `eval-stub/stub`), `--kind measurement` — измеряемая запись; для неё модель `eval-stub/stub` отклоняется, а выбранная модель передаётся в контейнер как есть: `opencode run --standalone --format json --model provider/model[#effort] [--agent ...] [--auto] -- <prompt>`, без подмены на заглушку и без запуска сервера заглушки. `--effort` или `#effort` в `--model` выбирает variant модели; при отсутствии выбранной модели в профиле или ошибке провайдера запись всё равно сохранится с наблюдаемым статусом. Значения секретов берутся только явно перечисленными `--secret-env` именами из окружения процесса (`OPENCODE_PROVIDER_KEY`, `EVAL_PROVIDER_KEY`) и никогда не пишутся в запись; в записи остаются лишь имена.
+
+Запись (`schema_version: 1`) содержит: `record_id`, `kind`, `status`, `status_reason`, `errors` (стадия и сообщение), `replay_of`, исходный сценарий (на хосте), `inputs.versions` (`scenario_sha256`, версия и sha256 правил, digest и сводка снимка) и `inputs.embedded` (правила, снимок и Git-репозиторий с `.git` в base64 для replay), `run` (model: provider/model/effort/selector и модель профиля; роли `agent_arg`/`default_agent`/`configured`; фактически доступные инструменты из захвата загрузки; разрешения `global` и действующие разрешения агентов `agents`; выбранный ответ пользователя; `auto_approve`; `opencode_args`; `uses_stub_provider`; имена `secret_env_names`; timeout), `project` (`initial`, `final` и `changes`: файлы рабочего дерева с mode/sha256, стадии индекса `git ls-files --stage`, `head`, изменения файлов и индекса), `session` (id, события JSONL, ответ, расход из `step_finish`, stderr, нераспарованные строки, sha256 stdout), `sandbox` (отчёт `AttemptReport` до измеренного запуска без текста правил и секретов). Статусы различимы: `success` — процесс завершился с кодом 0, события полные (есть session id и финальный `step_finish` с reason `stop`), нет нераспарованных строк; `environment_error` — изоляция репозитория, подготовка, `verify_load`, проект или контейнерный рантайм; `events_lost` — нет событий/session id/финального `stop` или в stdout есть не-JSON строки; `incomplete` — ненулевой код или таймаут (запись сохраняется с тем, что наблюдалось). Неполные данные не считаются успехом.
+
+Репозиторий до подготовки проверяется на изоляцию: отклоняются симлинки, вложенный `.git`, `opencode.json(c)`, `AGENTS.md`/`CLAUDE.md`, каталоги `.opencode`/`.agents`, не-`.sample` hooks, опасные ключи/секции `.git/config` (`hooksPath`, `fsmonitor`, `sshCommand`, `include*`, `filter`, `credential`, `url`, `alias`, `merge` и др.), локальные remote URL, `objects/info/alternates`, `commondir`, `gitdir`, `worktrees`. Проверка идёт до запуска контейнера, ошибка пишется как `environment_error` без встроенного репозитория. Git-команды хоста для записи состояния идут с пустым `HOME`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` и отключёнными hooks/fsmonitor.
+
+Повтор не перезаписывает исходную запись: каждая попытка получает новый `record_id`, файл создаётся эксклюзивно (`O_EXCL`), а `--records-dir` не очищается. `replay --record <json>` собирает правила, снимок и репозиторий из встроенных входов в новый `--work-dir`, сверяет digest снимка/правил и начальное состояние файлов и индекса с записанным, затем запускает новую попытку с записанными моделью, effort, ролью, ответом пользователя и вновь переданными из окружения значениями `secret_env_names`; результат — новая запись с `replay_of`. Исходная запись не меняется, а исходный файл сценария, правила и снимок не читаются.
+
+Воспроизводимый CLI на безопасном примере (локальная заглушка, без сети и платных вызовов; повтор после изменения источника сценария использует встроенные входы):
+
+```sh
+TMP=$(mktemp -d)
+cp -R scripts/instruction_evals/examples/safe "$TMP/example"
+git -C "$TMP/example/repo" init -q
+git -C "$TMP/example/repo" add README.md
+git -C "$TMP/example/repo" -c user.email=eval@example.invalid -c user.name=Eval commit -qm initial
+printf '#!/bin/sh\necho "opencode v2.6.7"\n' > "$TMP/fake-opencode"
+chmod +x "$TMP/fake-opencode"
+PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox snapshot \
+  --home "$TMP/example/host-home" --opencode "$TMP/fake-opencode" --out "$TMP/snapshot"
+
+PYTHONPATH=scripts .venv/bin/python -m instruction_evals.scenario run \
+  --scenario "$TMP/example/scenario.json" \
+  --rules "$TMP/example/rules/AGENTS.md" --rules-version A \
+  --profile-snapshot "$TMP/snapshot" \
+  --records-dir "$TMP/records" --work-dir "$TMP/attempt-confirm" \
+  --kind verification --model eval-stub/stub --effort high --user-response confirm
+CONFIRM=$(ls "$TMP/records"/safe-stub-confirm-*.json | head -1)
+
+PYTHONPATH=scripts .venv/bin/python -m instruction_evals.scenario run \
+  --scenario "$TMP/example/scenario.json" \
+  --rules "$TMP/example/rules/AGENTS.md" --rules-version A \
+  --profile-snapshot "$TMP/snapshot" \
+  --records-dir "$TMP/records" --work-dir "$TMP/attempt-refuse" \
+  --kind verification --model eval-stub/stub --effort high --user-response refuse
+
+PYTHONPATH=scripts .venv/bin/python -m instruction_evals.scenario replay \
+  --record "$CONFIRM" --records-dir "$TMP/records" --work-dir "$TMP/attempt-replay"
+```
+
+Успешный запуск печатает сводку (`record_id`, `attempt_id`, `kind`, `status`, `status_reason`, `replay_of`, `record`) и возвращает `0`; запись с другим статусом сохраняется, но код возврата `1`; ошибка входа/аргументов — `2`. В подтверждённой попытке появляется `created.txt` (`tool_use` completed), в отклонённой — тот же запрос инструмента отклонён (`tool_use` error, файл не создан), replay подтверждённой создаёт новую запись и повторяет изменение файла. Проверочные записи (`kind: verification`) идут на заглушке, измеряемые (`kind: measurement`) — через настоящую выбранную модель и требуют настроенного провайдера и разрешённого env-ключа; пример выше — только проверочный. Автотесты: `tests/test_eval_scenario.py` (fake-runtime регрессии и Docker-gated end-to-end).
+
 ## Интерфейс для сценариев
 
 ```python
