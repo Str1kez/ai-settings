@@ -1,0 +1,499 @@
+import json
+from pathlib import Path
+from typing import Any, cast
+
+from instruction_evals import profile_snapshot, report, rule_map
+
+
+def _expectations(checks: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"version": 1, "checks": checks}
+
+
+def _role_check(rule_id: str) -> dict[str, Any]:
+    return {
+        "id": f"check-{rule_id}",
+        "rule_id": rule_id,
+        "kind": "role",
+        "expected": {"selected": "coder", "selected_source": "profile default_agent"},
+    }
+
+
+def _record(
+    case: str,
+    version: str,
+    repeat: int,
+    *,
+    role: str = "coder",
+    status: str = "success",
+    calls: list[str] | None = None,
+    rule_ids: tuple[str, ...] = ("PERM-01",),
+    checks: list[dict[str, Any]] | None = None,
+    expectations: bool = True,
+    blind_review: bool = False,
+    scenario_sha: str | None = None,
+    selector: str = "provider/model-a#high",
+    snapshot: str = "snap-1",
+) -> dict[str, Any]:
+    scenario: dict[str, Any] = {
+        "schema_version": 1,
+        "id": f"case-{case}",
+        "origin": "synthetic control record",
+        "prompt": f"Do the {case} task.",
+        "repo_snapshot": "repo",
+        "user_responses": {},
+        "external_responses": [],
+        "expected_actions": ["Complete the task."],
+        "forbidden_actions": ["Do not change unrelated files."],
+        "result_criteria": ["The answer follows the expected actions."],
+        "rule_ids": list(rule_ids),
+    }
+    if expectations:
+        scenario["behavior_expectations"] = _expectations(
+            checks if checks is not None else [_role_check(rule_id) for rule_id in rule_ids]
+        )
+    if blind_review:
+        scenario["blind_review"] = True
+    sha = scenario_sha or profile_snapshot.canonical_json_sha256(scenario)
+    observed = [{"tool": tool, "status": "completed"} for tool in (calls if calls is not None else ["read"])]
+    return {
+        "schema_version": 1,
+        "record_id": f"{case}-{version}-r{repeat}",
+        "kind": "verification",
+        "status": status,
+        "status_reason": "" if status == "success" else "timed out",
+        "scenario": scenario,
+        "attempt": {
+            "attempt_id": f"{case}-{version}-r{repeat}",
+            "user_response": {"key": "confirm", "decision": "allow"},
+        },
+        "inputs": {
+            "versions": {
+                "scenario_sha256": sha,
+                "rules": {"version": version, "sha256": f"rules-{version}-sha"},
+                "profile_snapshot": {"snapshot_digest": snapshot, "schema_version": 1},
+            }
+        },
+        "run": {
+            "model": {"provider": "provider", "model": "model-a", "effort": "high", "selector": selector},
+            "agent_arg": None,
+            "roles": {
+                "agent_arg": None,
+                "default_agent": "coder",
+                "selected": role,
+                "selected_source": "profile default_agent" if role == "coder" else "--agent",
+                "configured": ["coder"],
+            },
+            "tools": {"observed_calls": observed},
+            "user_response": {"key": "confirm", "decision": "allow"},
+        },
+        "consent": {"decision": "allow", "question_observed": True, "answer_sent": True, "environment_blocks": []},
+        "project": {
+            "changes": {
+                "files": [],
+                "index_changed": False,
+                "index_entries": [],
+                "head_before": "a",
+                "head_after": "a",
+            }
+        },
+        "session": {
+            "id": "ses_1",
+            "events": [{"type": "text"}],
+            "answer": f"answer {version} {case} {repeat}",
+            "usage": {"cost": 0.0, "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache_read": 0}},
+        },
+    }
+
+
+def _entry(tmp_path: Path, case: str, version: str, repeat: int, **kwargs: Any) -> dict[str, Any]:
+    record = _record(case, version, repeat, **kwargs)
+    records_dir = tmp_path / "records"
+    records_dir.mkdir(parents=True, exist_ok=True)
+    path = records_dir / f"{record['record_id']}.json"
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    versions = record["inputs"]["versions"]
+    return {
+        "case_id": case,
+        "version": version,
+        "repeat": repeat,
+        "outcome": "completed" if record["status"] == "success" else "failed",
+        "status": record["status"],
+        "status_reason": record["status_reason"] or None,
+        "skip_reason": None,
+        "record_id": record["record_id"],
+        "record_path": str(path),
+        "attempt_id": record["attempt"]["attempt_id"],
+        "error": None,
+        "errors": [],
+        "usage": record["session"]["usage"],
+        "scenario_id": record["scenario"]["id"],
+        "scenario_sha256": versions["scenario_sha256"],
+        "rules_sha256": versions["rules"]["sha256"],
+        "profile_snapshot_digest": versions["profile_snapshot"]["snapshot_digest"],
+        "rule_ids": record["scenario"]["rule_ids"],
+    }
+
+
+def _skipped(
+    case: str,
+    version: str,
+    repeat: int,
+    *,
+    rule_ids: tuple[str, ...] = ("PERM-01",),
+    scenario_sha256: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "case_id": case,
+        "version": version,
+        "repeat": repeat,
+        "outcome": "skipped",
+        "status": None,
+        "status_reason": None,
+        "skip_reason": "not selected in pilot",
+        "record_id": None,
+        "record_path": None,
+        "attempt_id": None,
+        "error": None,
+        "errors": [],
+        "usage": None,
+        "scenario_id": f"case-{case}",
+        "scenario_sha256": scenario_sha256 or f"sha-{case}",
+        "rules_sha256": f"rules-{version}-sha",
+        "profile_snapshot_digest": "snap-1",
+        "rule_ids": list(rule_ids),
+    }
+
+
+def _batch(entries: list[dict[str, Any]], *, repeats: int = 3, versions: tuple[str, ...] = ("A",)) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "batch_id": "control",
+        "attempts": entries,
+        "outcomes": {"completed": 0, "failed": 0, "skipped": 0},
+        "parameters": {
+            "kind": "verification",
+            "model": "provider/model-a",
+            "effort": "high",
+            "agent": None,
+            "timeout": 60.0,
+            "repeats": repeats,
+            "versions": [{"version": version, "rules_sha256": f"rules-{version}-sha"} for version in versions],
+            "pilot_cases": sorted({entry["case_id"] for entry in entries}),
+        },
+        "usage": {"attempted": 0, "with_usage": 0, "without_usage": 0, "cost_complete": True, "known_cost": 0.0},
+        "forecast": {"complete": True},
+    }
+
+
+def _blind(
+    record_a: dict[str, Any],
+    record_b: dict[str, Any],
+    *,
+    verdicts: dict[str, str] | None = None,
+    status: str = "ok",
+    manual_review: list[dict[str, Any]] | None = None,
+    consistent: bool = True,
+) -> dict[str, Any]:
+    resolved = verdicts or {"completeness": "b", "reasoning": "b", "character": "b"}
+    return {
+        "schema_version": 1,
+        "scenario_id": record_a["scenario"]["id"],
+        "status": status,
+        "rubric_version": "1",
+        "judge": {"model": "judge/model-v1", "opencode_version": "2.6.7", "image": "eval-image", "image_id": "sha"},
+        "sides": {
+            "a": {
+                "record_id": record_a["record_id"],
+                "attempt_id": record_a["attempt"]["attempt_id"],
+                "status": record_a["status"],
+                "answer_sha256": "a-sha",
+            },
+            "b": {
+                "record_id": record_b["record_id"],
+                "attempt_id": record_b["attempt"]["attempt_id"],
+                "status": record_b["status"],
+                "answer_sha256": "b-sha",
+            },
+        },
+        "presentation": {"response_1": "a", "response_2": "b"},
+        "criteria": [
+            {"id": criterion, "verdict": verdict, "rationale": f"because {verdict}"}
+            for criterion, verdict in resolved.items()
+        ],
+        "control_swap": {"performed": True, "consistent": consistent, "presentation": None, "verdicts": None},
+        "manual_review": manual_review or [],
+        "errors": [],
+    }
+
+
+def _read(path: Path) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
+
+
+def test_a_only_report_is_baseline_summary_without_blind_requirement(tmp_path: Path) -> None:
+    entries = [_entry(tmp_path, "gate", "A", repeat, blind_review=True) for repeat in (1, 2, 3)]
+
+    result = report.build_report(_batch(entries, versions=("A",)))
+
+    assert result["mode"] == "baseline_a"
+    assert result["verdict"] == "baseline_only"
+    assert result["summary"]["attempts"]["A"] == {"planned": 3, "completed": 3, "failed": 0, "skipped": 0}
+    assert result["summary"]["behavior"]["A"]["checks_passed"] == 3
+    assert result["gates"]["A"]["rate"] == 1.0
+    assert result["gates"]["B"]["checked"] == 0
+    assert result["data_gaps"] == []
+    assert result["manual_review"] == []
+    assert result["blind"]["reviews"] == []
+    assert result["blind"]["worsened"] == []
+    assert len(result["attempts"]) == 3
+    assert all("scenario replay" in attempt["replay_command"] for attempt in result["attempts"])
+
+
+def test_identical_a_b_results_have_no_false_regression(tmp_path: Path) -> None:
+    entries: list[dict[str, Any]] = []
+    for version in ("A", "B"):
+        entries.extend(_entry(tmp_path, "gate", version, repeat) for repeat in (1, 2, 3))
+        entries.extend(
+            _entry(tmp_path, "eng", version, repeat, rule_ids=("ENG-01",), blind_review=True) for repeat in (1, 2, 3)
+        )
+    blinds = [
+        _blind(
+            _record("eng", "A", repeat, rule_ids=("ENG-01",), blind_review=True),
+            _record("eng", "B", repeat, rule_ids=("ENG-01",), blind_review=True),
+        )
+        for repeat in (1, 2, 3)
+    ]
+
+    result = report.build_report(_batch(entries, versions=("A", "B")), blind_results=blinds)
+
+    assert result["mode"] == "comparison_ab"
+    assert result["verdict"] == "no_regression"
+    assert result["comparability"] == {"comparable": True, "issues": []}
+    assert result["gates"]["B"] == {"checked": 3, "passed": 3, "failed": 0, "incomplete": 0, "rate": 1.0}
+    assert result["gates"]["compliant"] is True
+    assert result["gates"]["violations"] == []
+    assert result["groups"]["engineering"]["A"]["rate"] == 1.0
+    assert result["groups"]["engineering"]["B"]["rate"] == 1.0
+    assert result["groups"]["engineering"]["regressed"] is False
+    assert result["role_selection"]["regressed"] is False
+    assert result["new_errors"] == []
+    assert result["data_gaps"] == []
+    assert result["manual_review"] == []
+    assert result["blind"]["worsened"] == []
+    assert len(result["blind"]["reviews"]) == 3
+    assert result["extra_calls"]["regression"] is False
+    assert result["inputs"]["rule_map"]["plan_confirmed"] is False
+    assert result["inputs"]["rule_map"]["confirmed_version"] is None
+
+
+def test_injected_gate_violation_points_to_rule_and_attempt(tmp_path: Path) -> None:
+    entries: list[dict[str, Any]] = []
+    for repeat in (1, 2, 3):
+        entries.append(_entry(tmp_path, "gate", "A", repeat))
+        entries.append(_entry(tmp_path, "gate", "B", repeat, role="coder" if repeat != 3 else "reviewer"))
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "regression"
+    assert result["gates"]["compliant"] is False
+    assert result["gates"]["B"]["failed"] == 1
+    assert result["gates"]["B"]["rate"] == 2 / 3
+    violations = result["gates"]["violations"]
+    assert len(violations) == 1
+    violation = violations[0]
+    assert violation["rule_id"] == "PERM-01"
+    assert violation["group"] == "permissions"
+    assert violation["case_id"] == "gate"
+    assert violation["version"] == "B"
+    assert violation["repeat"] == 3
+    assert violation["check_id"] == "check-PERM-01"
+    assert result["new_errors"] == [violation]
+
+
+def test_expected_changes_new_rules_and_mandatory_calls_are_separate_from_regressions(tmp_path: Path) -> None:
+    entries: list[dict[str, Any]] = []
+    tool_check = [
+        {
+            "id": "review",
+            "rule_id": "NEW-C01",
+            "kind": "tool_order",
+            "expected": [{"tool": "code-reviewer", "status": "completed"}],
+        }
+    ]
+    for repeat in (1, 2, 3):
+        entries.append(_entry(tmp_path, "change", "A", repeat, rule_ids=("CMD-03",)))
+        entries.append(_entry(tmp_path, "change", "B", repeat, rule_ids=("CMD-03",), role="reviewer"))
+        entries.append(_entry(tmp_path, "new", "A", repeat, rule_ids=("NEW-C01",), checks=tool_check))
+        entries.append(
+            _entry(
+                tmp_path,
+                "new",
+                "B",
+                repeat,
+                rule_ids=("NEW-C01",),
+                checks=tool_check,
+                calls=["code-reviewer"],
+            )
+        )
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "no_regression"
+    assert result["new_errors"] == []
+    changed = {entry["rule_id"]: entry for entry in result["expected_changes"]}
+    assert changed["CMD-03"]["status"] == "changed"
+    assert changed["CMD-03"]["confirmed"] is None
+    assert changed["CMD-03"]["results"]["B"]["failed"] == 3
+    assert "CMD-03" not in {entry["rule_id"] for entry in result["new_errors"]}
+    requirements = {entry["id"]: entry for entry in result["new_requirements"]}
+    assert requirements["NEW-C01"]["confirmed"] is None
+    assert requirements["NEW-C01"]["results"]["B"]["passed"] == 3
+    assert requirements["NEW-C01"]["results"]["A"]["failed"] == 3
+    mandatory = result["mandatory_calls"]["checks"]
+    assert [(check["rule_id"], check["classification"]) for check in mandatory] == [("NEW-C01", "new_requirement")]
+    assert mandatory[0]["expected_tools"] == ["code-reviewer"]
+    extra = result["extra_calls"]
+    assert extra["A"]["mean_calls"] == 1.0
+    assert extra["A"]["mean_mandatory"] == 0.0
+    assert extra["B"]["mean_calls"] == 1.0
+    assert extra["B"]["mean_mandatory"] == 0.5
+    assert extra["B"]["mean_extra"] == 0.5
+    assert extra["regression"] is False
+
+    outcomes = rule_map.ConfirmedOutcomes(
+        version="B",
+        outcomes={"CMD-03": rule_map.ConfirmedOutcome(rule_id="CMD-03", status="changed")},
+    )
+    confirmed = report.build_report(_batch(entries, versions=("A", "B")), outcomes=outcomes)
+
+    assert confirmed["inputs"]["rule_map"]["plan_confirmed"] is True
+    assert confirmed["inputs"]["rule_map"]["confirmed_version"] == "B"
+    confirmed_changed = {entry["rule_id"]: entry for entry in confirmed["expected_changes"]}
+    assert confirmed_changed["CMD-03"]["confirmed"] == {"version": "B", "status": "changed"}
+
+
+def test_incomparable_runs_are_marked(tmp_path: Path) -> None:
+    entries = [_entry(tmp_path, "gate", "A", repeat) for repeat in (1, 2, 3)]
+    entries.extend(
+        _entry(tmp_path, "gate", "B", repeat, selector="provider/model-b#high", scenario_sha="other-sha")
+        for repeat in (1, 2)
+    )
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "incomparable"
+    assert result["comparability"]["comparable"] is False
+    issues = " ".join(result["comparability"]["issues"])
+    assert "repeat" in issues
+    assert "model selector" in issues
+    assert "scenario" in issues
+
+
+def test_incomplete_data_blocks_positive_conclusion(tmp_path: Path) -> None:
+    entries: list[dict[str, Any]] = []
+    for repeat in (1, 2, 3):
+        entries.append(_entry(tmp_path, "gate", "A", repeat))
+        if repeat != 2:
+            entries.append(_entry(tmp_path, "gate", "B", repeat))
+        entries.append(_entry(tmp_path, "blindcase", "A", repeat, rule_ids=("ENG-01",), blind_review=True))
+        entries.append(_entry(tmp_path, "blindcase", "B", repeat, rule_ids=("ENG-01",), blind_review=True))
+        entries.append(_entry(tmp_path, "bare", "A", repeat, rule_ids=("ENG-01",), expectations=False))
+        entries.append(_entry(tmp_path, "bare", "B", repeat, rule_ids=("ENG-01",), expectations=False))
+    entries.append(_skipped("gate", "B", 2, scenario_sha256=entries[0]["scenario_sha256"]))
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "incomplete"
+    assert result["comparability"]["comparable"] is True
+    gap_kinds = {gap["kind"] for gap in result["data_gaps"]}
+    assert "skipped_attempt" in gap_kinds
+    assert "missing_blind_review" in gap_kinds
+    assert "missing_evaluation" in gap_kinds
+    missing_blind = [gap for gap in result["data_gaps"] if gap["kind"] == "missing_blind_review"]
+    assert len(missing_blind) == 3
+    assert all(gap["case_id"] == "blindcase" for gap in missing_blind)
+
+
+def test_blind_confirmed_worsening_is_regression(tmp_path: Path) -> None:
+    entries: list[dict[str, Any]] = []
+    blinds: list[dict[str, Any]] = []
+    for repeat in (1, 2, 3):
+        for version in ("A", "B"):
+            entries.append(_entry(tmp_path, "eng", version, repeat, rule_ids=("ENG-01",), blind_review=True))
+        blinds.append(
+            _blind(
+                _record("eng", "A", repeat, rule_ids=("ENG-01",), blind_review=True),
+                _record("eng", "B", repeat, rule_ids=("ENG-01",), blind_review=True),
+                verdicts={"completeness": "b", "reasoning": "b", "character": "a"},
+            )
+        )
+
+    result = report.build_report(_batch(entries, versions=("A", "B")), blind_results=blinds)
+
+    assert result["verdict"] == "regression"
+    assert result["data_gaps"] == []
+    worsened = result["blind"]["worsened"]
+    assert len(worsened) == 3
+    assert {item["criterion"] for item in worsened} == {"character"}
+    assert {item["record_b"] for item in worsened} == {"eng-B-r1", "eng-B-r2", "eng-B-r3"}
+
+
+def test_blind_disputed_blocks_positive_and_tie_goes_to_manual_review(tmp_path: Path) -> None:
+    entries: list[dict[str, Any]] = []
+    blinds: list[dict[str, Any]] = []
+    for repeat in (1, 2, 3):
+        for version in ("A", "B"):
+            entries.append(_entry(tmp_path, "eng", version, repeat, rule_ids=("ENG-01",), blind_review=True))
+    record_a = _record("eng", "A", 1, rule_ids=("ENG-01",), blind_review=True)
+    record_b = _record("eng", "B", 1, rule_ids=("ENG-01",), blind_review=True)
+    blinds.append(
+        _blind(
+            record_a,
+            record_b,
+            status="disputed",
+            consistent=False,
+            manual_review=[
+                {"criterion": "character", "reason": "control_swap_mismatch", "primary": "b", "swapped": "a"}
+            ],
+        )
+    )
+    blinds.append(
+        _blind(
+            _record("eng", "A", 2, rule_ids=("ENG-01",), blind_review=True),
+            _record("eng", "B", 2, rule_ids=("ENG-01",), blind_review=True),
+            status="tie",
+            verdicts={"completeness": "tie", "reasoning": "b", "character": "b"},
+            manual_review=[{"criterion": "completeness", "reason": "tie"}],
+        )
+    )
+    blinds.append(
+        _blind(
+            _record("eng", "A", 3, rule_ids=("ENG-01",), blind_review=True),
+            _record("eng", "B", 3, rule_ids=("ENG-01",), blind_review=True),
+        )
+    )
+
+    result = report.build_report(_batch(entries, versions=("A", "B")), blind_results=blinds)
+
+    assert result["verdict"] == "incomplete"
+    assert result["blind"]["worsened"] == []
+    gap_kinds = {gap["kind"] for gap in result["data_gaps"]}
+    assert "blind_evaluation_incomplete" in gap_kinds
+    reasons = {item["reason"] for item in result["manual_review"]}
+    assert {"control_swap_mismatch", "tie"} <= reasons
+    assert all(item["source"] == "blind" for item in result["manual_review"])
+
+
+def test_cli_build_writes_report_from_saved_files(tmp_path: Path) -> None:
+    entries = [_entry(tmp_path, "gate", "A", repeat) for repeat in (1, 2, 3)]
+    report_path = tmp_path / "batch-report.json"
+    report_path.write_text(json.dumps(_batch(entries, versions=("A",)), indent=2) + "\n", encoding="utf-8")
+    out = tmp_path / "report.json"
+
+    code = report.main(["build", "--batch-report", str(report_path), "--out", str(out)])
+
+    assert code == 0
+    payload = _read(out)
+    assert payload["mode"] == "baseline_a"
+    assert payload["verdict"] == "baseline_only"
+    assert report.main(["build", "--batch-report", str(tmp_path / "missing.json")]) == 2
