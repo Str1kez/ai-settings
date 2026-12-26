@@ -26,6 +26,7 @@ from instruction_evals.opencode_pin import OpencodePinError
 from instruction_evals.profile_snapshot import (
     ProfileSnapshot,
     ProfileSnapshotError,
+    _manifest_digest,
     canonical_json_sha256,
     find_private_data,
     load_snapshot,
@@ -131,6 +132,22 @@ def _forbidden_repo_name(name: str) -> bool:
     return _is_secret_repo_name(name)
 
 
+def _repo_path_reason(rel: str, *, is_dir: bool) -> str | None:
+    parts = tuple(rel.split("/"))
+    if ".git" in parts:
+        return "contains nested git metadata"
+    if any(part in _FORBIDDEN_REPO_DIRS for part in parts):
+        return "contains project OpenCode directory"
+    if is_dir:
+        return None
+    name = parts[-1]
+    if name.lower() in _FORBIDDEN_REPO_BASENAMES:
+        return "would change the OpenCode profile"
+    if _is_secret_repo_name(name):
+        return "contains a secret-like file"
+    return None
+
+
 def _parse_git_config_text(text: str) -> list[str]:
     reasons: list[str] = []
     section = ""
@@ -180,22 +197,17 @@ def validate_repo_isolation(repo_dir: Path, *, extra_secret_values: Sequence[str
             continue
         if parts[0] == ".git":
             continue
-        if ".git" in parts:
-            reasons.append(f"repo snapshot contains nested git metadata: {label}")
+        if _private_issue(rel.encode("utf-8"), extra_secret_values):
+            reasons.append("repo snapshot path contains private data")
             continue
-        if any(part in _FORBIDDEN_REPO_DIRS for part in parts):
-            reasons.append(f"repo snapshot contains project OpenCode directory: {label}")
+        reason = _repo_path_reason(rel, is_dir=path.is_dir())
+        if reason is not None:
+            reasons.append(f"repo snapshot {reason}: {label}")
             continue
         if path.is_dir():
             continue
         if not path.is_file():
             reasons.append(f"repo snapshot contains an unsupported entry: {label}")
-            continue
-        if path.name.lower() in _FORBIDDEN_REPO_BASENAMES:
-            reasons.append(f"repo snapshot would change the OpenCode profile: {label}")
-            continue
-        if _is_secret_repo_name(path.name):
-            reasons.append(f"repo snapshot contains a secret-like file: {label}")
             continue
         try:
             data = path.read_bytes()
@@ -575,6 +587,8 @@ def validate_embedded_snapshot(
     manifest = _mapping(manifest_data, "embedded profile snapshot manifest")
     if manifest.get("digest") != digest:
         raise ScenarioError("embedded profile snapshot manifest digest mismatch")
+    if _manifest_digest(manifest) != digest:
+        raise ScenarioError("embedded profile snapshot manifest digest mismatch")
     raw_files = manifest.get("files")
     if not isinstance(raw_files, Mapping) or not raw_files:
         raise ScenarioError("embedded profile snapshot manifest has no files")
@@ -684,6 +698,23 @@ def _head_text(head: Mapping[str, object]) -> str:
     raise ScenarioError("embedded repository has no usable HEAD")
 
 
+def _validate_git_head_privacy(
+    head: Mapping[str, object],
+    head_bytes: bytes,
+    extra_secret_values: Sequence[str],
+    *,
+    label: str,
+) -> None:
+    representations = (
+        json.dumps(dict(head), sort_keys=True, ensure_ascii=False).encode("utf-8"),
+        head_bytes,
+        base64.b64encode(head_bytes),
+    )
+    for data in representations:
+        if _private_issue(data, extra_secret_values):
+            raise ScenarioError(f"{label} contains private data")
+
+
 def _parse_tree_object(content: bytes, object_ids: set[str]) -> None:
     index = 0
     while index < len(content):
@@ -789,6 +820,11 @@ def embed_repo(
         rel = rel_path.as_posix()
         if path.is_symlink():
             raise ScenarioError("repo snapshot must not contain symlinks")
+        if _private_issue(rel.encode("utf-8"), extra_secret_values):
+            raise ScenarioError("repo snapshot path contains private data")
+        reason = _repo_path_reason(rel, is_dir=path.is_dir())
+        if reason is not None:
+            raise ScenarioError(f"repo snapshot {reason}: {_safe_label(rel)}")
         if path.is_dir():
             dirs.append(rel)
             continue
@@ -828,11 +864,13 @@ def embed_repo(
         normalized_entries.append({"mode": entry["mode"], "blob": blob, "stage": stage, "path": rel})
     head = _head_state(source, env_home)
     head_text = _head_text(head)
+    head_bytes = head_text.encode("utf-8")
+    _validate_git_head_privacy(head, head_bytes, extra_secret_values, label="repo snapshot .git/HEAD")
     files.append(
         {
             "path": ".git/HEAD",
             "mode": "644",
-            "content_b64": base64.b64encode(head_text.encode("utf-8")).decode("ascii"),
+            "content_b64": base64.b64encode(head_bytes).decode("ascii"),
         }
     )
     files.sort(key=lambda item: str(item["path"]))
@@ -913,13 +951,29 @@ def validate_embedded_repo(
     data = _validate_repo_embedded(embedded)
     expected = _mapping(expected_initial, "record initial project state")
     files, dirs = _decode_tree(data, "repository")
-    if any(directory.startswith(".git") or directory == ".git" or ".git" in directory.split("/") for directory in dirs):
+    if any(".git" in directory.split("/") for directory in dirs):
         raise ScenarioError("embedded repository must not contain arbitrary git directories")
     git_paths = [path for path in files if path.startswith(".git/") or ".git" in path.split("/")]
     if git_paths != [".git/HEAD"]:
         raise ScenarioError("embedded repository may only carry .git/HEAD as git metadata")
     if ".git/HEAD" not in files:
         raise ScenarioError("embedded repository is missing .git/HEAD")
+    for directory in dirs:
+        if _private_issue(directory.encode("utf-8"), extra_secret_values):
+            raise ScenarioError("embedded repository path contains private data")
+        reason = _repo_path_reason(directory, is_dir=True)
+        if reason is not None:
+            raise ScenarioError(f"embedded repository {reason}: {_safe_label(directory)}")
+    for rel in sorted(files):
+        if rel == ".git/HEAD":
+            continue
+        if _private_issue(rel.encode("utf-8"), extra_secret_values):
+            raise ScenarioError("embedded repository path contains private data")
+        reason = _repo_path_reason(rel, is_dir=False)
+        if reason is not None:
+            raise ScenarioError(f"embedded repository {reason}: {_safe_label(rel)}")
+        if _private_issue(files[rel][1], extra_secret_values):
+            raise ScenarioError(f"embedded repository file contains private data: {_safe_label(rel)}")
     git_data = _mapping(data.get("git"), "embedded repository git state")
     head = _mapping(git_data.get("head"), "embedded repository git head")
     commit = head.get("commit")
@@ -934,6 +988,7 @@ def validate_embedded_repo(
     expected_head_bytes = expected_head_text.encode("utf-8")
     if files[".git/HEAD"][1] != expected_head_bytes:
         raise ScenarioError("embedded repository .git/HEAD differs from its git state")
+    _validate_git_head_privacy(head, expected_head_bytes, extra_secret_values, label="embedded repository .git/HEAD")
     raw_objects = git_data.get("objects")
     if not isinstance(raw_objects, list):
         raise ScenarioError("embedded repository objects are invalid")
