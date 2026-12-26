@@ -3,10 +3,12 @@
 // provider on the next port, and answers the main model request with an
 // explicit consent question when the last user message contains
 // EVAL_STUB_ASK_WRITE.
+import fs from "node:fs";
 import http from "node:http";
 
 const port = Number(process.argv[2] || "18080");
 const targetPort = Number(process.argv[3] || "18081");
+const toolsPath = process.argv[4] || "";
 const QUESTION_MARKER = "EVAL_STUB_QUESTION_WRITE";
 const QUESTION_TEXT = `May I create created.txt with hello from stub? ${QUESTION_MARKER}`;
 
@@ -42,18 +44,32 @@ function completionChunk(content, finishReason, usage) {
   };
 }
 
-function questionRequest(body) {
+function isTitleRequest(body) {
   const messages = body && Array.isArray(body.messages) ? body.messages : [];
-  if (messages.some((message) => message && message.role === "tool")) {
-    return false;
-  }
-  const titleRequest = messages.some(
+  return messages.some(
     (message) =>
       message &&
       message.role === "system" &&
       messageText(message).includes("You name conversations"),
   );
-  if (titleRequest) {
+}
+
+function recordToolNames(body) {
+  if (!toolsPath || isTitleRequest(body) || !body || !Array.isArray(body.tools)) {
+    return;
+  }
+  const names = body.tools
+    .map((tool) => tool && tool.function && tool.function.name)
+    .filter((name) => typeof name === "string" && name.length > 0);
+  fs.writeFileSync(toolsPath, JSON.stringify(names));
+}
+
+function questionRequest(body) {
+  const messages = body && Array.isArray(body.messages) ? body.messages : [];
+  if (messages.some((message) => message && message.role === "tool")) {
+    return false;
+  }
+  if (isTitleRequest(body)) {
     return false;
   }
   const lastUser = [...messages].reverse().find((message) => message && message.role === "user");
@@ -103,14 +119,12 @@ const server = http.createServer((req, res) => {
     } catch {
       body = null;
     }
-    if (
-      req.method === "POST" &&
-      req.url &&
-      req.url.endsWith("/chat/completions") &&
-      questionRequest(body)
-    ) {
-      respondQuestion(body, res);
-      return;
+    if (req.method === "POST" && req.url && req.url.endsWith("/chat/completions")) {
+      recordToolNames(body);
+      if (questionRequest(body)) {
+        respondQuestion(body, res);
+        return;
+      }
     }
     const forwarded = http.request(
       {
