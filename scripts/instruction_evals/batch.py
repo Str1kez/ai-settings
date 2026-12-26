@@ -68,6 +68,13 @@ class RulesEntry:
 
 
 @dataclass(frozen=True)
+class _Baseline:
+    path: Path
+    base_dir: Path
+    entries: Mapping[tuple[str, int], dict[str, Any]]
+
+
+@dataclass(frozen=True)
 class BatchConfig:
     batch_id: str
     config_path: Path
@@ -248,6 +255,58 @@ def load_batch_config(path: Path) -> BatchConfig:
     )
 
 
+def _load_baseline(config: BatchConfig, path: Path) -> _Baseline:
+    baseline_path = Path(path).resolve()
+    try:
+        payload: object = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise BatchError(f"cannot read baseline report {baseline_path}: {exc}") from exc
+    report = _require_mapping(payload, "baseline report")
+    if report.get("schema_version") != BATCH_REPORT_SCHEMA_VERSION:
+        raise BatchError("baseline report schema_version is missing or unsupported")
+    raw_attempts = report.get("attempts")
+    if not isinstance(raw_attempts, list):
+        raise BatchError("baseline report attempts must be a list")
+    rules_by_version = {entry.version: entry for entry in config.versions}
+    if "B" not in rules_by_version:
+        raise BatchError("baseline report requires rules versions A and B")
+    a_rules = rules_by_version["A"].rules
+    expected = {(case.case_id, repeat): case for case in config.cases for repeat in range(1, config.repeats + 1)}
+    entries: dict[tuple[str, int], dict[str, Any]] = {}
+    for index, raw in enumerate(raw_attempts):
+        entry = _require_mapping(raw, f"baseline report attempts[{index}]")
+        version = _require_string(entry.get("version"), f"baseline report attempts[{index}].version")
+        if version != "A":
+            raise BatchError(f"baseline report must contain only version A attempts, got {version!r}")
+        case_id = _require_string(entry.get("case_id"), f"baseline report attempts[{index}].case_id")
+        repeat = entry.get("repeat")
+        if type(repeat) is not int:
+            raise BatchError(f"baseline report attempts[{index}].repeat must be an integer")
+        key = (case_id, repeat)
+        if key in entries:
+            raise BatchError(f"baseline report repeats attempt {case_id} A {repeat}")
+        entries[key] = dict(entry)
+    missing = sorted(set(expected) - set(entries))
+    extra = sorted(set(entries) - set(expected))
+    if missing or extra:
+        raise BatchError(
+            f"baseline report attempts do not match selected cases and repeats: missing={missing} extra={extra}"
+        )
+    pilot = set(config.pilot)
+    for key, case in expected.items():
+        entry = entries[key]
+        outcome = entry.get("outcome")
+        if outcome not in ("completed", "failed", "skipped"):
+            raise BatchError(f"baseline report attempt {key[0]} A {key[1]} has unknown outcome {outcome!r}")
+        if (outcome == "skipped") != (case.case_id not in pilot):
+            raise BatchError(f"baseline report pilot selection differs for case {case.case_id}")
+        if entry.get("scenario_sha256") != canonical_json_sha256(case.scenario.raw):
+            raise BatchError(f"baseline report scenario sha256 differs for case {case.case_id}")
+        if entry.get("rules_sha256") != a_rules.sha256:
+            raise BatchError(f"baseline report rules hash for version A differs for case {case.case_id}")
+    return _Baseline(path=baseline_path, base_dir=baseline_path.parent, entries=entries)
+
+
 def _planned_entries(config: BatchConfig) -> list[dict[str, object]]:
     pilot = set(config.pilot)
     entries: list[dict[str, object]] = []
@@ -265,7 +324,7 @@ def _planned_entries(config: BatchConfig) -> list[dict[str, object]]:
     return entries
 
 
-def plan_batch(config: BatchConfig) -> dict[str, Any]:
+def _plan_payload(config: BatchConfig, baseline: _Baseline | None) -> dict[str, Any]:
     entries = _planned_entries(config)
     pilot = set(config.pilot)
     parameters: dict[str, Any] = {
@@ -282,6 +341,8 @@ def plan_batch(config: BatchConfig) -> dict[str, Any]:
         "work_dir": str(config.work_dir),
         "secret_env_names": list(config.secret_env),
     }
+    if baseline is not None:
+        parameters["baseline_report"] = str(baseline.path)
     cases_payload: list[dict[str, Any]] = []
     for case in config.cases:
         cases_payload.append(
@@ -295,7 +356,7 @@ def plan_batch(config: BatchConfig) -> dict[str, Any]:
                 "attempts": len(config.versions) * config.repeats,
             }
         )
-    return {
+    payload: dict[str, Any] = {
         "schema_version": BATCH_SCHEMA_VERSION,
         "batch_id": config.batch_id,
         "planned_attempts": len(entries),
@@ -303,6 +364,14 @@ def plan_batch(config: BatchConfig) -> dict[str, Any]:
         "parameters": parameters,
         "cases": cases_payload,
     }
+    if baseline is not None:
+        payload["reused_attempts"] = len(baseline.entries)
+    return payload
+
+
+def plan_batch(config: BatchConfig, *, baseline_report: Path | None = None) -> dict[str, Any]:
+    baseline = _load_baseline(config, baseline_report) if baseline_report is not None else None
+    return _plan_payload(config, baseline)
 
 
 def _collect_extra_env(names: Sequence[str]) -> dict[str, str]:
@@ -437,13 +506,19 @@ def run_pilot(
     *,
     report_out: Path,
     runtime: ContainerRuntime | None = None,
+    baseline_report: Path | None = None,
 ) -> dict[str, Any]:
-    plan = plan_batch(config)
+    baseline = _load_baseline(config, baseline_report) if baseline_report is not None else None
+    plan = _plan_payload(config, baseline)
+    report_path = Path(report_out)
+    if report_path.exists():
+        raise BatchError(f"report already exists: {report_path}")
     extra_env = _collect_extra_env(config.secret_env)
     case_by_id = {case.case_id: case for case in config.cases}
     rules_by_version = {entry.version: entry for entry in config.versions}
+    planned_entries = _planned_entries(config)
     attempts_payload: list[dict[str, Any]] = []
-    for planned in _planned_entries(config):
+    for planned in planned_entries:
         case_id = str(planned["case_id"])
         version = str(planned["version"])
         repeat_raw = planned["repeat"]
@@ -451,6 +526,17 @@ def run_pilot(
             raise BatchError("repeat must be an integer")
         repeat = repeat_raw
         base: dict[str, object] = {"case_id": case_id, "version": version, "repeat": repeat}
+        if version == "A" and baseline is not None:
+            entry = copy.deepcopy(baseline.entries[(case_id, repeat)])
+            entry["reused_from_baseline"] = True
+            raw_record_path = entry.get("record_path")
+            if isinstance(raw_record_path, str) and raw_record_path:
+                record_path = Path(raw_record_path)
+                if not record_path.is_absolute():
+                    record_path = baseline.base_dir / record_path
+                entry["record_path"] = os.path.relpath(record_path.resolve(), report_path.resolve().parent)
+            attempts_payload.append(entry)
+            continue
         case = case_by_id[case_id]
         rules_entry = rules_by_version[version]
         if not planned["pilot"]:
@@ -529,7 +615,13 @@ def run_pilot(
         "failed": sum(1 for entry in attempts_payload if entry["outcome"] == "failed"),
         "skipped": sum(1 for entry in attempts_payload if entry["outcome"] == "skipped"),
     }
-    usage_payload, forecast = _usage_summary(attempts_payload, full_attempts=int(plan["planned_attempts"]))
+    if baseline is None:
+        counted_attempts = attempts_payload
+        full_attempts = int(plan["planned_attempts"])
+    else:
+        counted_attempts = [entry for entry in attempts_payload if not entry.get("reused_from_baseline")]
+        full_attempts = sum(1 for entry in planned_entries if entry["version"] != "A")
+    usage_payload, forecast = _usage_summary(counted_attempts, full_attempts=full_attempts)
     report: dict[str, Any] = {
         "schema_version": BATCH_REPORT_SCHEMA_VERSION,
         "batch_id": config.batch_id,
@@ -540,7 +632,7 @@ def run_pilot(
         "usage": usage_payload,
         "forecast": forecast,
     }
-    _write_report(Path(report_out), report)
+    _write_report(report_path, report)
     return report
 
 
@@ -554,6 +646,7 @@ def repeat_attempt(
     records_dir: Path,
     timeout: float | None = None,
     runtime: ContainerRuntime | None = None,
+    base_dir: Path | None = None,
 ) -> dict[str, Any]:
     if report.get("schema_version") != BATCH_REPORT_SCHEMA_VERSION:
         raise BatchError("batch report schema_version is missing or unsupported")
@@ -572,19 +665,22 @@ def repeat_attempt(
             break
     if found is None:
         raise BatchError(f"no record for attempt {case_id} {version} repeat {repeat} in batch report")
-    record_path = found.get("record_path")
-    if not isinstance(record_path, str) or not record_path:
+    record_path_raw = found.get("record_path")
+    if not isinstance(record_path_raw, str) or not record_path_raw:
         raise BatchError(f"attempt {case_id} {version} repeat {repeat} has no record to replay")
+    record_path = Path(record_path_raw)
+    if not record_path.is_absolute() and base_dir is not None:
+        record_path = base_dir / record_path
     try:
         return scenario.replay_record(
-            Path(record_path),
+            record_path,
             work_dir=work_dir,
             records_dir=records_dir,
             timeout=timeout,
             runtime=runtime,
         )
     except (OSError, ValueError, scenario.ScenarioError, sandbox.SandboxError) as exc:
-        raise BatchError(f"cannot replay record {record_path}: {exc}") from exc
+        raise BatchError(f"cannot replay record {record_path_raw}: {exc}") from exc
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -595,9 +691,15 @@ def _parser() -> argparse.ArgumentParser:
     subcommands = parser.add_subparsers(dest="command", required=True)
     plan = subcommands.add_parser("plan", help="print planned attempts and parameters without running")
     plan.add_argument("--config", required=True, type=Path, help="batch config JSON file")
+    plan.add_argument(
+        "--baseline-report", type=Path, default=None, help="saved A-only batch report to reuse version A attempts"
+    )
     run = subcommands.add_parser("run", help="run only the explicitly selected pilot cases")
     run.add_argument("--config", required=True, type=Path, help="batch config JSON file")
     run.add_argument("--report-out", required=True, type=Path, help="new file for the batch report")
+    run.add_argument(
+        "--baseline-report", type=Path, default=None, help="saved A-only batch report to reuse version A attempts"
+    )
     repeat = subcommands.add_parser("repeat", help="replay one recorded attempt from a batch report")
     repeat.add_argument("--report", required=True, type=Path, help="existing batch report JSON file")
     repeat.add_argument("--case", required=True, dest="case_id", help="case id from the batch report")
@@ -614,11 +716,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "plan":
             config = load_batch_config(args.config)
-            print(json.dumps(plan_batch(config), indent=2, ensure_ascii=False))
+            print(
+                json.dumps(
+                    plan_batch(config, baseline_report=args.baseline_report),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
             return 0
         if args.command == "run":
             config = load_batch_config(args.config)
-            report = run_pilot(config, report_out=args.report_out)
+            report = run_pilot(config, report_out=args.report_out, baseline_report=args.baseline_report)
             outcomes = report.get("outcomes")
             failed = outcomes.get("failed") if isinstance(outcomes, dict) else 1
             summary = {
@@ -644,6 +752,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             work_dir=args.work_dir,
             records_dir=args.records_dir,
             timeout=args.timeout,
+            base_dir=Path(args.report).resolve().parent,
         )
         record_id = str(record.get("record_id"))
         summary = scenario.record_summary(record, Path(args.records_dir) / f"{record_id}.json")
