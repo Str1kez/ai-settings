@@ -125,6 +125,21 @@ def _require_mapping(value: object, name: str) -> dict[str, Any]:
     return value
 
 
+def _validate_run_kind(kind: str, selection: scenario.ModelSelection, secret_names: Sequence[str]) -> None:
+    is_stub = scenario.is_stub_selection(selection)
+    if kind == "verification":
+        if not is_stub:
+            raise BatchError(
+                "kind verification requires eval-stub/stub; a live model is allowed only with kind measurement"
+            )
+        if secret_names:
+            raise BatchError(
+                f"kind verification must not pass secret_env names: {', '.join(sorted(set(secret_names)))}"
+            )
+    elif kind == "measurement" and is_stub:
+        raise BatchError("eval-stub/stub is a local verification stub; run it with kind verification")
+
+
 def _require_string(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise BatchError(f"{name} must be a non-empty string")
@@ -247,7 +262,7 @@ def load_batch_config(path: Path) -> BatchConfig:
     if effort_raw is not None and not isinstance(effort_raw, str):
         raise BatchError("effort must be a string or null")
     try:
-        scenario.parse_model(model, effort_raw)
+        selection = scenario.parse_model(model, effort_raw)
     except scenario.ScenarioError as exc:
         raise BatchError(str(exc)) from exc
     agent_raw = data.get("agent")
@@ -262,6 +277,7 @@ def load_batch_config(path: Path) -> BatchConfig:
     disallowed = sorted(set(secret_raw) - ALLOWED_SECRET_ENV)
     if disallowed:
         raise BatchError(f"secret env is not allowed: {', '.join(disallowed)}")
+    _validate_run_kind(kind, selection, tuple(secret_raw))
     return BatchConfig(
         batch_id=batch_id,
         config_path=config_path,
@@ -722,6 +738,11 @@ def run_pilot(
     runtime: ContainerRuntime | None = None,
     baseline_report: Path | None = None,
 ) -> dict[str, Any]:
+    try:
+        selection = scenario.parse_model(config.model, config.effort)
+    except scenario.ScenarioError as exc:
+        raise BatchError(str(exc)) from exc
+    _validate_run_kind(config.kind, selection, config.secret_env)
     baseline = _load_baseline(config, baseline_report) if baseline_report is not None else None
     plan = _plan_payload(config, baseline)
     report_path = Path(report_out)

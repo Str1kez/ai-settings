@@ -304,6 +304,24 @@ def parse_model(model: str, effort: str | None = None) -> ModelSelection:
     return ModelSelection(provider=provider, model=model_name, effort=effective_effort, selector=selector)
 
 
+def is_stub_selection(selection: ModelSelection) -> bool:
+    return f"{selection.provider}/{selection.model}" == _STUB_MODEL
+
+
+def _validate_run_kind(kind: str, selection: ModelSelection, secret_names: Sequence[str]) -> None:
+    if kind == "verification":
+        if not is_stub_selection(selection):
+            raise ScenarioError(
+                "kind verification requires eval-stub/stub; a live model is allowed only with kind measurement"
+            )
+        if secret_names:
+            raise ScenarioError(
+                f"kind verification must not forward secret env: {', '.join(sorted(set(secret_names)))}"
+            )
+    elif kind == "measurement" and is_stub_selection(selection):
+        raise ScenarioError("eval-stub/stub is a local verification stub; run it with --kind verification")
+
+
 def _resolve_user_response(scenario: Scenario, key: str | None) -> dict[str, object] | None:
     if not scenario.user_responses:
         if key is not None:
@@ -1242,7 +1260,7 @@ def _run_embedded_scenario(
         redacted = _redact_record(record, list(extra_env.values()))
         _write_record(records_dir, redacted)
         return redacted
-    uses_stub = f"{selection.provider}/{selection.model}" == _STUB_MODEL
+    uses_stub = is_stub_selection(selection)
     record["run"]["uses_stub_provider"] = uses_stub
     if uses_stub:
         stub_source = Path(__file__).resolve().with_name("scenario_stub.mjs")
@@ -1442,8 +1460,11 @@ def run_scenario(
     if kind not in KINDS:
         raise ScenarioError(f"kind must be one of {', '.join(KINDS)}")
     selection = parse_model(model, effort)
-    if kind == "measurement" and f"{selection.provider}/{selection.model}" == _STUB_MODEL:
-        raise ScenarioError("eval-stub/stub is a local verification stub; run it with --kind verification")
+    secrets = dict(extra_env or {})
+    disallowed = sorted(set(secrets) - ALLOWED_SECRET_ENV)
+    if disallowed:
+        raise ScenarioError(f"extra env is not allowed: {', '.join(disallowed)}")
+    _validate_run_kind(kind, selection, list(secrets))
     selected_response = _resolve_user_response(scenario, user_response)
     if profile_snapshot is None:
         raise ScenarioError("profile_snapshot: profile snapshot is required; base profile fallback is not allowed")
@@ -1454,10 +1475,6 @@ def run_scenario(
         raise ScenarioError(f"profile snapshot is required and must be valid: {exc}") from exc
     if timeout <= 0:
         raise ScenarioError("timeout must be positive")
-    secrets = dict(extra_env or {})
-    disallowed = sorted(set(secrets) - ALLOWED_SECRET_ENV)
-    if disallowed:
-        raise ScenarioError(f"extra env is not allowed: {', '.join(disallowed)}")
     extra_values = list(secrets.values())
     _scan_scenario_inputs(scenario.raw, extra_values)
     rules_embedded = embed_rules(
@@ -1621,6 +1638,10 @@ def replay_record(
     kind = _require_string(record.get("kind"), "record kind")
     if kind not in KINDS:
         raise ScenarioError("record kind is invalid")
+    recorded_secret_names = run_meta.get("secret_env_names", [])
+    if not isinstance(recorded_secret_names, list) or not all(isinstance(name, str) for name in recorded_secret_names):
+        raise ScenarioError("record run.secret_env_names is invalid")
+    _validate_run_kind(kind, selection, [str(name) for name in recorded_secret_names])
     agent = run_meta.get("agent_arg")
     if agent is not None and not isinstance(agent, str):
         raise ScenarioError("record run.agent_arg is invalid")
@@ -1663,9 +1684,6 @@ def replay_record(
     )
     if effective_timeout <= 0:
         raise ScenarioError("timeout must be positive")
-    recorded_secret_names = run_meta.get("secret_env_names", [])
-    if not isinstance(recorded_secret_names, list) or not all(isinstance(name, str) for name in recorded_secret_names):
-        raise ScenarioError("record run.secret_env_names is invalid")
     extra_env = _collect_secret_env([str(name) for name in recorded_secret_names])
     extra_values = list(extra_env.values())
     _scan_scenario_inputs(scenario.raw, extra_values)

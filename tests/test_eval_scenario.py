@@ -907,6 +907,9 @@ def test_secrets_are_redacted_in_record_and_env_values_are_not_saved(
         tmp_path,
         runtime=secret_runtime,
         work="work-secret",
+        kind="measurement",
+        model="openai/gpt-5",
+        effort=None,
         extra_env={"EVAL_PROVIDER_KEY": secret},
     )
 
@@ -1027,37 +1030,27 @@ def test_measurement_opencode_remaps_provider_key_to_native_api_key_in_container
 
 
 @pytest.mark.parametrize(
-    ("kind", "model", "extra_env", "expected_secret_env"),
+    ("model", "extra_env", "expected_secret_env"),
     [
         (
-            "measurement",
             "openai/gpt-5#high",
             {"OPENCODE_PROVIDER_KEY": "secret-value"},
             {"OPENCODE_PROVIDER_KEY": "secret-value"},
         ),
         (
-            "measurement",
             "opencode/deepseek-v4.1-flash#high",
             {"EVAL_PROVIDER_KEY": "secret-value"},
             {"EVAL_PROVIDER_KEY": "secret-value"},
         ),
         (
-            "verification",
-            "opencode/deepseek-v4.1-flash#high",
-            {"OPENCODE_PROVIDER_KEY": "secret-value"},
-            {"OPENCODE_PROVIDER_KEY": "secret-value"},
-        ),
-        (
-            "measurement",
             "opencode/deepseek-v4.1-flash#high",
             {"OPENCODE_PROVIDER_KEY": "secret-value", "EVAL_PROVIDER_KEY": "other-value"},
             {"OPENCODE_API_KEY": "secret-value", "EVAL_PROVIDER_KEY": "other-value"},
         ),
     ],
 )
-def test_measurement_opencode_key_remap_leaves_other_providers_and_verification_alone(
+def test_measurement_opencode_key_remap_leaves_other_providers_alone(
     tmp_path: Path,
-    kind: str,
     model: str,
     extra_env: Mapping[str, str],
     expected_secret_env: Mapping[str, str],
@@ -1067,7 +1060,7 @@ def test_measurement_opencode_key_remap_leaves_other_providers_and_verification_
         tmp_path,
         runtime=runtime,
         work="work-key-scope",
-        kind=kind,
+        kind="measurement",
         model=model,
         effort=None,
         extra_env=extra_env,
@@ -1078,6 +1071,88 @@ def test_measurement_opencode_key_remap_leaves_other_providers_and_verification_
         dict(expected_secret_env),
         dict(expected_secret_env),
     ]
+
+
+def test_verification_rejects_live_model_and_secret_env_before_any_attempt(tmp_path: Path) -> None:
+    runtime = ScenarioFakeRuntime()
+
+    with pytest.raises(scenario.ScenarioError, match="eval-stub/stub"):
+        _run(
+            tmp_path,
+            runtime=runtime,
+            work="work-live-verification",
+            kind="verification",
+            model="opencode/deepseek-v4.1-flash#high",
+            effort=None,
+        )
+    with pytest.raises(scenario.ScenarioError, match="secret"):
+        _run(
+            tmp_path,
+            runtime=runtime,
+            work="work-secret-verification",
+            kind="verification",
+            model="eval-stub/stub",
+            effort=None,
+            extra_env={"OPENCODE_PROVIDER_KEY": "synthetic-secret"},
+        )
+
+    assert runtime.measured_specs == []
+    assert list((tmp_path / "records").glob("*.json")) == []
+    assert not (tmp_path / "work-live-verification").exists()
+    assert not (tmp_path / "work-secret-verification").exists()
+
+
+def test_replay_rejects_recorded_verification_with_live_model_or_secrets_before_any_attempt(tmp_path: Path) -> None:
+    runtime = ScenarioFakeRuntime()
+    _, record_path = _run(tmp_path, runtime=runtime, work="work-replay-source")
+    original = json.loads(record_path.read_text(encoding="utf-8"))
+    tampered = tmp_path / "tampered"
+    tampered.mkdir()
+
+    live = json.loads(json.dumps(original))
+    live["run"]["model"].update(
+        {"provider": "openai", "model": "gpt-5", "effort": "high", "selector": "openai/gpt-5#high"}
+    )
+    live_path = tampered / "live.json"
+    live_path.write_text(json.dumps(live), encoding="utf-8")
+
+    secret = json.loads(json.dumps(original))
+    secret["run"]["secret_env_names"] = ["EVAL_PROVIDER_KEY"]
+    secret_path = tampered / "secret.json"
+    secret_path.write_text(json.dumps(secret), encoding="utf-8")
+
+    stub_measurement = json.loads(json.dumps(original))
+    stub_measurement["kind"] = "measurement"
+    stub_measurement_path = tampered / "measurement.json"
+    stub_measurement_path.write_text(json.dumps(stub_measurement), encoding="utf-8")
+
+    replay_runtime = ScenarioFakeRuntime()
+    with pytest.raises(scenario.ScenarioError, match="eval-stub/stub"):
+        scenario.replay_record(
+            record_path=live_path,
+            records_dir=tmp_path / "records-live",
+            work_dir=tmp_path / "work-replay-live",
+            runtime=replay_runtime,
+        )
+    with pytest.raises(scenario.ScenarioError, match="secret"):
+        scenario.replay_record(
+            record_path=secret_path,
+            records_dir=tmp_path / "records-secret",
+            work_dir=tmp_path / "work-replay-secret",
+            runtime=replay_runtime,
+        )
+    with pytest.raises(scenario.ScenarioError, match="stub"):
+        scenario.replay_record(
+            record_path=stub_measurement_path,
+            records_dir=tmp_path / "records-measurement",
+            work_dir=tmp_path / "work-replay-measurement",
+            runtime=replay_runtime,
+        )
+
+    assert replay_runtime.measured_specs == []
+    assert not (tmp_path / "work-replay-live").exists()
+    assert not (tmp_path / "work-replay-secret").exists()
+    assert not (tmp_path / "work-replay-measurement").exists()
 
 
 def test_measurement_rejects_native_api_key_as_external_secret_name(tmp_path: Path) -> None:

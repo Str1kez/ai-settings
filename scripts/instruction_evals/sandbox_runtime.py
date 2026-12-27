@@ -166,8 +166,15 @@ class DockerRuntime(ContainerRuntime):
                 timeout=spec.timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            self._remove_container(spec.name)
-            raise ContainerTimeoutError(f"container {spec.name} timed out after {spec.timeout}s") from exc
+            cleanup_error: str | None = None
+            try:
+                self._remove_container(spec.name)
+            except ContainerRuntimeError as cleanup_exc:
+                cleanup_error = str(cleanup_exc)
+            message = f"container {spec.name} timed out after {spec.timeout}s"
+            if cleanup_error is not None:
+                message += f"; container cleanup failed: {cleanup_error}"
+            raise ContainerTimeoutError(message) from exc
         return ContainerResult(
             returncode=result.returncode,
             stdout=result.stdout,
@@ -177,7 +184,7 @@ class DockerRuntime(ContainerRuntime):
 
     def _remove_container(self, name: str) -> None:
         try:
-            subprocess.run(
+            result = subprocess.run(
                 [self._docker, "rm", "-f", name],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -185,5 +192,9 @@ class DockerRuntime(ContainerRuntime):
                 check=False,
                 timeout=30,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        except subprocess.TimeoutExpired as exc:
+            raise ContainerRuntimeError(f"docker rm timed out for {name}") from exc
+        except OSError as exc:
+            raise ContainerRuntimeError(f"docker rm failed for {name}: {exc}") from exc
+        if result.returncode != 0:
+            raise ContainerRuntimeError(f"docker rm failed for {name}: {_tail(result.stderr or result.stdout)}")

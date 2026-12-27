@@ -129,6 +129,9 @@ def test_plan_shows_attempt_count_and_parameters_without_running(tmp_path: Path)
         ({"rules": {"B": {"path": "x", "version": "B"}}}, "A"),
         ({"rules": {"A": {"path": "x", "version": "A"}, "C": {"path": "y", "version": "C"}}}, "version"),
         ({"secret_env": ["HOME"]}, "secret"),
+        ({"model": "openai/gpt-5"}, "eval-stub/stub"),
+        ({"model": "eval-stub/stub", "secret_env": ["EVAL_PROVIDER_KEY"]}, "secret"),
+        ({"kind": "measurement"}, "stub"),
     ],
 )
 def test_config_rejects_invalid_pilot_repeats_versions_and_secrets(
@@ -320,7 +323,11 @@ def test_batch_report_does_not_expose_secret_values_or_rules_content(
 ) -> None:
     secret = "batch-secret-value-456"
     monkeypatch.setenv("EVAL_PROVIDER_KEY", secret)
-    config_path = _write_config(tmp_path, pilot=("safe-confirm",), repeats=3, secret_env=("EVAL_PROVIDER_KEY",))
+    config_path = _edit_config(
+        _write_config(tmp_path, pilot=("safe-confirm",), repeats=3, secret_env=("EVAL_PROVIDER_KEY",)),
+        kind="measurement",
+        model="openai/gpt-5",
+    )
     config = batch.load_batch_config(config_path)
     report_path = tmp_path / "report.json"
 
@@ -596,7 +603,7 @@ def test_join_baseline_reports_rejects_conflicts_and_mismatched_plans(tmp_path: 
     shutil.copytree(snapshot, other_snapshot)
     mismatches: list[tuple[str, dict[str, object] | None, str]] = [
         ("changed-rules", None, "\n# changed rules A\n"),
-        ("changed-model", {"model": "eval-stub/other"}, ""),
+        ("changed-kind-model", {"kind": "measurement", "model": "openai/gpt-5"}, ""),
         ("changed-effort", {"effort": "low"}, ""),
         ("changed-profile", {"profile_snapshot": os.path.relpath(other_snapshot, config_path.parent)}, ""),
         ("changed-repeats", {"repeats": 4}, ""),

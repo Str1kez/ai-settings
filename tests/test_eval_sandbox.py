@@ -817,6 +817,38 @@ def test_attempt_runs_only_once_with_verified_load(tmp_path: Path) -> None:
         override.run(["sh", "-c", "true"], extra_env={"HOME": "/tmp"})
 
 
+def test_docker_timeout_reports_cleanup_failure_with_timeout_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if argv[1] == "run":
+            raise subprocess.TimeoutExpired(argv, timeout=1.0)
+        return subprocess.CompletedProcess(argv, 1, "", "no such container")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    spec = sandbox_runtime.RunSpec(
+        image_ref=sandbox.IMAGE_REF,
+        mounts=(),
+        workdir="/home/node/repo",
+        command=("opencode", "run", "hi"),
+        env={},
+        secret_env={},
+        timeout=1.0,
+        name="eval-timeout",
+    )
+
+    with pytest.raises(sandbox_runtime.ContainerTimeoutError) as excinfo:
+        sandbox_runtime.DockerRuntime().run(spec)
+
+    message = str(excinfo.value)
+    assert "timed out after 1.0s" in message
+    assert "cleanup failed" in message
+    assert "no such container" in message
+    assert isinstance(excinfo.value.__cause__, subprocess.TimeoutExpired)
+    assert [argv[:2] for argv in calls] == [["docker", "run"], ["docker", "rm"]]
+
+
 def test_docker_run_argv_keeps_secret_values_out_of_argv(tmp_path: Path) -> None:
     spec = sandbox_runtime.RunSpec(
         image_ref=sandbox.IMAGE_REF,
