@@ -96,7 +96,18 @@ result = report.build_report(
 `--changed-target`). Изменённые файлы в B должны быть только у заявленных
 целей: отчёт сверит встроенные манифесты снимков и отвергнет лишние отличия.
 
+Обе версии кода берутся из Git: A из `git archive "$BASE"`, B — тот же архив
+плюс только отслеживаемые изменённые файлы рабочего дерева. Неотслеживаемые
+файлы, бэкапы и ключи в копию не попадают; staged-изменения отклоняются явной
+проверкой, поэтому правку держите в рабочем дереве или коммите, а не только в
+индексе.
+
+`opencode --version` берётся с настоящего CLI: `check-pin` и `snapshot` сами
+сверяют его с пином `container/opencode.lock.json` и останавливают выполнение
+при расхождении. Подменный бинарник не используется.
+
 ```sh
+set -euo pipefail
 ROOT=$(git rev-parse --show-toplevel)
 BASE=<base-ref>
 TARGET=skill:python-standards   # rules | skill:<name> | agent:<name>
@@ -104,22 +115,42 @@ TARGET=skill:python-standards   # rules | skill:<name> | agent:<name>
 TMP=$(mktemp -d)
 mkdir -p "$TMP/a" "$TMP/b"
 git -C "$ROOT" archive "$BASE" | tar -x -C "$TMP/a"
-rsync -a --exclude .git --exclude '.env' --exclude '.env.*' --exclude .scratch \
-  --exclude .venv --exclude __pycache__ --exclude .pytest_cache \
-  --exclude .ruff_cache --exclude .mypy_cache --exclude opencode.jsonc \
-  "$ROOT/" "$TMP/b/"
-for src in "$TMP/a" "$TMP/b"; do
-  git -C "$src" init -q
-  git -C "$src" add -A
-  git -C "$src" -c user.email=eval@example.invalid -c user.name=Eval commit -qm snapshot
-done
+git -C "$ROOT" archive "$BASE" | tar -x -C "$TMP/b"
+
+# B: только tracked-изменения рабочего дерева; staged и untracked не попадают.
+git -C "$ROOT" diff --quiet --cached || {
+  echo "error: staged changes in $ROOT are not supported; unstage them or commit the change" >&2
+  exit 1
+}
+git -C "$ROOT" diff --name-only "$BASE" -- > "$TMP/changed.txt"
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  git -C "$ROOT" ls-files --error-unmatch -- "$path" >/dev/null
+  if [ -e "$ROOT/$path" ]; then
+    mkdir -p "$TMP/b/$(dirname "$path")"
+    cp -p "$ROOT/$path" "$TMP/b/$path"
+  else
+    rm -f "$TMP/b/$path"
+  fi
+done < "$TMP/changed.txt"
+
+# Настоящий CLI OpenCode: при несовпадении версии с пином обе команды падают.
+PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox check-pin
 
 # Плоские правила, агенты и минимальный профиль OpenCode в temp HOME.
 # Скиллы раскладываются копиями: снимок не принимает ссылки из чужого temp-каталога.
 for side in a b; do
   src="$TMP/$side"
+  # sync.py agents читает только tracked-шаблоны; индекс temp-копии содержит
+  # только agents, без массового индексирования и коммита.
+  git -C "$src" init -q
+  git -C "$src" add -- agents
   home="$TMP/home-$side"
-  mkdir -p "$home"
+  mkdir -p "$home/.config/opencode"
+  # Синтетический профиль локальной заглушки eval-stub: без хостового конфига,
+  # auth и секретов.
+  cp "$src/scripts/instruction_evals/examples/safe/host-home/.config/opencode/opencode.jsonc" \
+    "$home/.config/opencode/opencode.jsonc"
   HOME="$home" python3 "$src/scripts/sync.py" rules
   HOME="$home" python3 "$src/scripts/sync.py" agents
   HOME="$home" python3 "$src/scripts/sync.py" opencode
@@ -131,12 +162,10 @@ done
 cp "$TMP/home-a/.config/opencode/AGENTS.md" "$TMP/rules_A.md"
 cp "$TMP/home-b/.config/opencode/AGENTS.md" "$TMP/rules_B.md"
 
-printf '#!/bin/sh\necho "opencode v2.6.7"\n' > "$TMP/fake-opencode"
-chmod +x "$TMP/fake-opencode"
 PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox snapshot \
-  --home "$TMP/home-a" --opencode "$TMP/fake-opencode" --out "$TMP/snapshot-a"
+  --home "$TMP/home-a" --out "$TMP/snapshot-a"
 PYTHONPATH=scripts .venv/bin/python -m instruction_evals.sandbox snapshot \
-  --home "$TMP/home-b" --opencode "$TMP/fake-opencode" --out "$TMP/snapshot-b"
+  --home "$TMP/home-b" --out "$TMP/snapshot-b"
 
 python3 scripts/instruction_evals/affected.py --base "$BASE" --materialize "$TMP/scenarios"
 
