@@ -54,6 +54,20 @@ calls. The mandatory conditions are:
   merge until the cause is fixed and the check rerun. Do not replace failed
   attempts with successful repeats.
 
+## Isolated session without Docker socket
+
+With no Docker socket, an external executor declared in the private
+`.scratch/instruction-evals/runner-ready.json` (`base`, `model`,
+`approved_budget_usd`, `repeats`; no keys) can run the comparison. After the
+standalone check and uncovered fix above, request it from the repository root
+with `python3 scripts/instruction_evals/affected.py --base HEAD --materialize .scratch/instruction-evals/request`
+into an explicit new clean directory. That command only writes `batch-scenarios.json`, does
+not run Docker and is not a result: report waiting and stop before merge. The
+executor runs the REPORT.md recipe on your selection in verified independent
+copies and returns the report to this session; then finish the PR with versions,
+results and deviations, stopping when evidence is missing. Without a declared
+executor the normal path stays unchanged.
+
 ## Pull request
 
 Include the rules/scenario versions (hashes), selected scenarios and why they
