@@ -351,6 +351,116 @@ def test_cli_plan_prints_attempts_and_parameters_without_running(
     assert not (config_path.parent / "work").exists()
 
 
+def test_baseline_report_reuses_saved_a_attempts_and_runs_only_b(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path = _write_config(
+        tmp_path,
+        pilot=("safe-confirm",),
+        repeats=3,
+        versions=("A",),
+        case_responses=(("safe-confirm", "confirm"), ("safe-refuse", "refuse")),
+    )
+    baseline_config = batch.load_batch_config(config_path)
+    baseline_report_path = tmp_path / "baseline" / "batch-report.json"
+    baseline_report = batch.run_pilot(
+        baseline_config,
+        report_out=baseline_report_path,
+        runtime=ScenarioFakeRuntime(results=[sandbox_runtime.ContainerTimeoutError("timed out")]),
+    )
+    baseline_bytes = baseline_report_path.read_bytes()
+    baseline_records = {path.name: path.read_bytes() for path in baseline_config.records_dir.glob("*.json")}
+    baseline_failed = _attempt_entry(baseline_report, "safe-confirm", "A", 1)
+    assert baseline_failed["outcome"] == "failed"
+
+    original_config = cast(dict[str, Any], json.loads(config_path.read_text(encoding="utf-8")))
+    original_rules_a = (config_path.parent / original_config["rules"]["A"]["path"]).read_text(encoding="utf-8")
+    updated_config = {
+        **original_config,
+        "rules": {**original_config["rules"], "B": {"path": "rules-B.md", "version": "B"}},
+        "records_dir": "records-b",
+        "work_dir": "work-b",
+    }
+    (config_path.parent / "rules-B.md").write_text("# Global rules B\n", encoding="utf-8")
+    config_path.write_text(json.dumps(updated_config, indent=2) + "\n", encoding="utf-8")
+    config = batch.load_batch_config(config_path)
+
+    plan = batch.plan_batch(config, baseline_report=baseline_report_path)
+    assert plan["reused_attempts"] == 6
+    assert plan["parameters"]["baseline_report"] == str(baseline_report_path.resolve())
+    assert batch.main(["plan", "--config", str(config_path), "--baseline-report", str(baseline_report_path)]) == 0
+    assert cast(dict[str, Any], json.loads(capsys.readouterr().out))["reused_attempts"] == 6
+
+    report_path = tmp_path / "comparison-input" / "batch-report.json"
+    runtime = ScenarioFakeRuntime()
+    report = batch.run_pilot(config, report_out=report_path, runtime=runtime, baseline_report=baseline_report_path)
+
+    assert len(runtime.measured_specs) == 6
+    assert sorted(path.name for path in config.work_dir.iterdir()) == sorted(
+        f"safe-confirm-B-r{repeat}" for repeat in (1, 2, 3)
+    )
+    assert len(list(config.records_dir.glob("*.json"))) == 3
+    assert baseline_report_path.read_bytes() == baseline_bytes
+    assert {path.name: path.read_bytes() for path in baseline_config.records_dir.glob("*.json")} == baseline_records
+    assert report["outcomes"] == {"completed": 5, "failed": 1, "skipped": 6}
+
+    for repeat in (1, 2, 3):
+        reused = _attempt_entry(report, "safe-confirm", "A", repeat)
+        original = _attempt_entry(baseline_report, "safe-confirm", "A", repeat)
+        assert reused["reused_from_baseline"] is True
+        assert reused["outcome"] == original["outcome"]
+        assert reused["errors"] == original["errors"]
+        assert reused["record_path"] == os.path.relpath(
+            Path(str(original["record_path"])).resolve(), report_path.resolve().parent
+        )
+        assert not Path(str(reused["record_path"])).is_absolute()
+        assert (report_path.parent / str(reused["record_path"])).resolve() == Path(
+            str(original["record_path"])
+        ).resolve()
+        fresh = _attempt_entry(report, "safe-confirm", "B", repeat)
+        assert fresh["outcome"] == "completed"
+        assert not fresh.get("reused_from_baseline")
+        assert Path(str(fresh["record_path"])).is_file()
+    assert _attempt_entry(report, "safe-confirm", "A", 1)["error"] == baseline_failed["error"]
+    assert _attempt_entry(report, "safe-refuse", "A", 1)["reused_from_baseline"] is True
+    assert _attempt_entry(report, "safe-refuse", "A", 1)["outcome"] == "skipped"
+    assert _attempt_entry(report, "safe-refuse", "B", 1)["outcome"] == "skipped"
+
+    usage = cast(dict[str, Any], report["usage"])
+    assert usage["attempted"] == 3
+    assert usage["with_usage"] == 3
+    assert usage["known_cost"] == 0.0
+    forecast = cast(dict[str, Any], report["forecast"])
+    assert forecast["full_attempts"] == 6
+
+    a_rules_path = config_path.parent / original_config["rules"]["A"]["path"]
+
+    def rejects(config_changes: dict[str, object] | None = None, *, rules_suffix: str = "") -> None:
+        config_path.write_text(
+            json.dumps({**original_config, **(config_changes or {})}, indent=2) + "\n", encoding="utf-8"
+        )
+        if rules_suffix:
+            a_rules_path.write_text(original_rules_a + rules_suffix, encoding="utf-8")
+        try:
+            bad_config = batch.load_batch_config(config_path)
+            bad_runtime = ScenarioFakeRuntime()
+            with pytest.raises(batch.BatchError, match="baseline"):
+                batch.run_pilot(
+                    bad_config,
+                    report_out=tmp_path / "rejected-report.json",
+                    runtime=bad_runtime,
+                    baseline_report=baseline_report_path,
+                )
+            assert bad_runtime.measured_specs == []
+        finally:
+            config_path.write_text(json.dumps(original_config, indent=2) + "\n", encoding="utf-8")
+            a_rules_path.write_text(original_rules_a, encoding="utf-8")
+
+    rejects({"repeats": 4})
+    rejects({"pilot": ["safe-refuse"]})
+    rejects(rules_suffix="\n# changed rules A\n")
+
+
 def _docker_available() -> bool:
     if shutil.which("docker") is None:
         return False

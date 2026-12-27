@@ -4,6 +4,8 @@
 
 Пилот выбирается только явно: список `pilot` в конфиге. Полный набор автоматически не запускается. Попытки вне `pilot` остаются в отчёте как `skipped`.
 
+Для сравнения A+B с уже собранным результатом A в `plan` и `run` передаётся `--baseline-report` — сохранённый отчёт пилота только с A. Совпадение случаев, `pilot`, числа повторов, `scenario_sha256` и хэша правил A проверяется до запуска; при расхождении команда завершается ошибкой. Попытки A переносятся из отчёта как есть, включая `failed` и `skipped`, а заново запускается только B. Файлы baseline не изменяются, пути к записям A пересчитываются относительно нового отчёта. Расход и прогноз нового запуска считают только выполненные сейчас попытки B; расход A остаётся в его попытках и виден в отчёте `08`.
+
 ## Конфиг
 
 Пути считаются относительно файла конфига (абсолютные тоже допускаются).
@@ -48,6 +50,11 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.batch plan --config bat
 PYTHONPATH=scripts .venv/bin/python -m instruction_evals.batch run \
   --config batch.json --report-out batch-report.json
 
+# A+B с повторным использованием сохранённого A: запускается только B.
+PYTHONPATH=scripts .venv/bin/python -m instruction_evals.batch run \
+  --config batch-ab.json --report-out batch-ab-report.json \
+  --baseline-report batch-a-report.json
+
 # Повтор конкретной попытки через существующий replay; исходная запись и отчёт не меняются.
 PYTHONPATH=scripts .venv/bin/python -m instruction_evals.batch repeat \
   --report batch-report.json --case safe-confirm --version A --repeat 1 \
@@ -62,14 +69,14 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.batch repeat \
 
 `batch-report.json` содержит:
 
-- `plan`: `planned_attempts`, `pilot_attempts`, параметры запуска и список случаев;
-- `attempts`: по каждой запланированной попытке `case_id`, `version`, `repeat`, `outcome` (`completed` — запись `success`, `failed` — запись с другим статусом или ошибка подготовки, `skipped` — не выбрана в пилоте), `status`, `status_reason`, `record_id`, `record_path`, `attempt_id`, `usage`, версии входов (`scenario_sha256`, `rules_sha256`, `profile_snapshot_digest`) и `rule_ids`;
+- `plan`: `planned_attempts`, `pilot_attempts`, параметры запуска и список случаев; с `--baseline-report` ещё `reused_attempts` и `parameters.baseline_report`;
+- `attempts`: по каждой запланированной попытке `case_id`, `version`, `repeat`, `outcome` (`completed` — запись `success`, `failed` — запись с другим статусом или ошибка подготовки, `skipped` — не выбрана в пилоте), `status`, `status_reason`, `record_id`, `record_path`, `attempt_id`, `usage`, версии входов (`scenario_sha256`, `rules_sha256`, `profile_snapshot_digest`) и `rule_ids`; перенесённые из baseline попытки A помечены `reused_from_baseline: true` и имеют `record_path` относительно нового отчёта;
 - `outcomes`: счётчики `completed`, `failed`, `skipped`;
-- `usage`: `attempted`, `with_usage`, `without_usage`, `cost_complete`, `known_cost`, `tokens`, `unknown_usage_attempts`;
-- `forecast`: `full_attempts`, `pilot_attempts`, `basis_attempts`, `complete`, `mean_cost_per_attempt`, `full_cost`, `assumptions`.
+- `usage`: `attempted`, `with_usage`, `without_usage`, `cost_complete`, `known_cost`, `tokens`, `unknown_usage_attempts`; с `--baseline-report` считает только новые попытки B;
+- `forecast`: `full_attempts`, `pilot_attempts`, `basis_attempts`, `complete`, `mean_cost_per_attempt`, `full_cost`, `assumptions`; с `--baseline-report` `full_attempts` — только B.
 
 Расход берётся из `session.usage` записи (`step_finish` OpenCode). Если в записи usage отсутствует (сбой, таймаут, потеря событий), попытка попадает в `unknown_usage_attempts` и в `without_usage`: это неизвестный расход, а не ноль. В таком случае `cost_complete` и `forecast.complete` — `false`, а `full_cost` и `mean_cost_per_attempt` — `null`; ноль в прогнозе появляется только когда все попытки пилота явно вернули usage (например, заглушка с `cost: 0`).
 
 `record_path` в попытке — путь к самодостаточной записи `03` для отчёта `08`; повтор берёт её через `scenario.replay_record`, создаёт новую запись с `replay_of` и не перезаписывает исходную.
 
-Логика лежит в `scripts/instruction_evals/batch.py`; тесты — `tests/test_eval_batch.py` (fake-runtime и Docker-gated мини-пилот из 3 попыток на безопасном примере `03`).
+Логика лежит в `scripts/instruction_evals/batch.py`; тесты — `tests/test_eval_batch.py` (fake-runtime, переиспользование baseline A и Docker-gated мини-пилот из 3 попыток на безопасном примере `03`).

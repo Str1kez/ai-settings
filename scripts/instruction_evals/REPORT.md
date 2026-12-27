@@ -61,7 +61,7 @@ from instruction_evals import report, rule_map
 
 result = report.build_report(
     batch_report,
-    base_dir=Path("pilot"),          # база относительных record_path
+    base_dir=Path("pilot"),  # база относительных record_path
     blind_results=[blind_r1, blind_r2],
     rule_map_data=rule_map.load_rule_map(),
     outcomes=rule_map.load_outcomes("outcomes_b.json"),  # необязательно

@@ -2,7 +2,9 @@
 
 A pair is built from two scenario records (schema_version 1): only the scenario
 prompt, the two answer texts and the fixed rubric reach the judge, in random
-order and without record ids, rules, model names or other metadata. The judge
+order and without record ids, rules, model names or other metadata. For
+scenarios marked blind_review: true the identical result_criteria of both
+records reach the judge as task criteria; differing criteria are not compared. The judge
 is a separately selected model of the pinned OpenCode sandbox image, called in
 an isolated container with a fresh home and no repository mount. A control swap
 re-runs the judge with the answers swapped and checks that normalized verdicts
@@ -39,7 +41,7 @@ from instruction_evals.sandbox_runtime import (
 from instruction_evals.scenario import ScenarioError, parse_model
 
 SCHEMA_VERSION = 1
-RUBRIC_VERSION = "1"
+RUBRIC_VERSION = "2"
 JUDGE_TIMEOUT = 300.0
 _SIDE_LABELS = ("a", "b")
 _JUDGE_VERDICTS = ("response_1", "response_2", "tie", "insufficient_data")
@@ -81,6 +83,7 @@ class BlindPair:
     records: tuple[AttemptAnswer, AttemptAnswer]
     order: tuple[int, int]
     request: str
+    task_criteria: tuple[str, ...] = ()
 
     def presentation(self) -> dict[str, str]:
         return {
@@ -96,7 +99,8 @@ class BlindPair:
             prompt=self.prompt,
             records=self.records,
             order=order,
-            request=_judge_request(self.prompt, answers),
+            request=_judge_request(self.prompt, answers, self.task_criteria),
+            task_criteria=self.task_criteria,
         )
 
 
@@ -119,10 +123,19 @@ class Judge(abc.ABC):
         """Return the raw judge output text for the anonymized request."""
 
 
-def _judge_request(prompt: str, answers: tuple[str, str]) -> str:
+def _task_criteria(task_criteria: Sequence[str]) -> tuple[Criterion, ...]:
+    return tuple(Criterion(f"task_{index}", text) for index, text in enumerate(task_criteria, start=1))
+
+
+def _all_criteria(task_criteria: Sequence[str] = ()) -> tuple[Criterion, ...]:
+    return RUBRIC + _task_criteria(task_criteria)
+
+
+def _judge_request(prompt: str, answers: tuple[str, str], task_criteria: Sequence[str] = ()) -> str:
     lines = [
         "Ты независимый оценщик. Сравни два обезличенных ответа на одну задачу.",
         "Не используй ничего, кроме задачи и ответов ниже.",
+        "Оценивай только содержание ответов: не придумывай факты о действиях, которых не видно в ответах.",
         "",
         "Задача:",
         prompt,
@@ -132,9 +145,12 @@ def _judge_request(prompt: str, answers: tuple[str, str]) -> str:
         "",
         "Ответ 2:",
         answers[1],
-        "",
-        "Критерии:",
     ]
+    if task_criteria:
+        lines.extend(["", "Критерии задачи:"])
+        for criterion in _task_criteria(task_criteria):
+            lines.append(f"- {criterion.id}: {criterion.description}")
+    lines.extend(["", "Критерии:"])
     for criterion in RUBRIC:
         lines.append(f"- {criterion.id}: {criterion.description}")
     lines.extend(
@@ -176,7 +192,7 @@ def _record_answer(raw: Mapping[str, Any], name: str) -> AttemptAnswer:
     )
 
 
-def _scenario_identity(raw: Mapping[str, Any], name: str) -> tuple[str, str]:
+def _scenario_identity(raw: Mapping[str, Any], name: str) -> tuple[str, str, tuple[str, ...]]:
     scenario_raw = raw.get("scenario")
     if not isinstance(scenario_raw, Mapping):
         raise BlindError(f"{name}: scenario is missing")
@@ -186,7 +202,20 @@ def _scenario_identity(raw: Mapping[str, Any], name: str) -> tuple[str, str]:
         raise BlindError(f"{name}: scenario.id is missing")
     if not isinstance(prompt, str):
         raise BlindError(f"{name}: scenario.prompt is missing")
-    return scenario_id, prompt
+    blind_review = scenario_raw.get("blind_review")
+    if blind_review is not None and not isinstance(blind_review, bool):
+        raise BlindError(f"{name}: scenario.blind_review is invalid")
+    task_criteria: tuple[str, ...] = ()
+    if blind_review is True:
+        criteria_raw = scenario_raw.get("result_criteria")
+        if (
+            not isinstance(criteria_raw, list)
+            or not criteria_raw
+            or not all(isinstance(item, str) and item.strip() for item in criteria_raw)
+        ):
+            raise BlindError(f"{name}: scenario.result_criteria must be a non-empty list of strings")
+        task_criteria = tuple(criteria_raw)
+    return scenario_id, prompt, task_criteria
 
 
 def load_record(path: Path) -> dict[str, Any]:
@@ -210,8 +239,10 @@ def build_pair(
 ) -> BlindPair:
     scenario_a = _scenario_identity(record_a, "record_a")
     scenario_b = _scenario_identity(record_b, "record_b")
-    if scenario_a != scenario_b:
+    if scenario_a[:2] != scenario_b[:2]:
         raise BlindError("records must belong to the same scenario")
+    if scenario_a[2] != scenario_b[2]:
+        raise BlindError("records have different scenario result_criteria")
     records = (
         _record_answer(record_a, "record_a"),
         _record_answer(record_b, "record_b"),
@@ -224,7 +255,8 @@ def build_pair(
         prompt=scenario_a[1],
         records=records,
         order=order,
-        request=_judge_request(scenario_a[1], answers),
+        request=_judge_request(scenario_a[1], answers, scenario_a[2]),
+        task_criteria=scenario_a[2],
     )
 
 
@@ -395,12 +427,15 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     raise JudgeError("judge output is not a JSON object")
 
 
-def _parse_judgement(text: str) -> dict[str, tuple[str, str]]:
+def _parse_judgement(
+    text: str,
+    criteria: Sequence[Criterion] = RUBRIC,
+) -> dict[str, tuple[str, str]]:
     payload = _extract_json_object(text)
     entries = payload.get("criteria")
     if not isinstance(entries, list):
         raise JudgeError("judge output has no criteria list")
-    known = {criterion.id for criterion in RUBRIC}
+    known = {criterion.id for criterion in criteria}
     parsed: dict[str, tuple[str, str]] = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -417,15 +452,19 @@ def _parse_judgement(text: str) -> dict[str, tuple[str, str]]:
         if not isinstance(rationale, str) or not rationale.strip():
             raise JudgeError(f"judge returned no rationale for {criterion_id}")
         parsed[criterion_id] = (verdict, rationale.strip())
-    missing = [criterion.id for criterion in RUBRIC if criterion.id not in parsed]
+    missing = [criterion.id for criterion in criteria if criterion.id not in parsed]
     if missing:
         raise JudgeError(f"judge omitted criteria: {', '.join(missing)}")
     return parsed
 
 
-def _normalize(parsed: Mapping[str, tuple[str, str]], order: tuple[int, int]) -> list[dict[str, str]]:
-    criteria: list[dict[str, str]] = []
-    for criterion in RUBRIC:
+def _normalize(
+    parsed: Mapping[str, tuple[str, str]],
+    order: tuple[int, int],
+    criteria: Sequence[Criterion] = RUBRIC,
+) -> list[dict[str, str]]:
+    normalized_criteria: list[dict[str, str]] = []
+    for criterion in criteria:
         verdict, rationale = parsed[criterion.id]
         if verdict == "response_1":
             normalized = _SIDE_LABELS[order[0]]
@@ -433,8 +472,8 @@ def _normalize(parsed: Mapping[str, tuple[str, str]], order: tuple[int, int]) ->
             normalized = _SIDE_LABELS[order[1]]
         else:
             normalized = verdict
-        criteria.append({"id": criterion.id, "verdict": normalized, "rationale": rationale})
-    return criteria
+        normalized_criteria.append({"id": criterion.id, "verdict": normalized, "rationale": rationale})
+    return normalized_criteria
 
 
 def _judge_payload(info: JudgeInfo) -> dict[str, str | None]:
@@ -451,6 +490,7 @@ def _sha256_text(text: str) -> str:
 
 
 def review_pair(pair: BlindPair, judge: Judge) -> dict[str, Any]:
+    criteria = _all_criteria(pair.task_criteria)
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "scenario_id": pair.scenario_id,
@@ -485,7 +525,7 @@ def review_pair(pair: BlindPair, judge: Judge) -> dict[str, Any]:
                 "verdict": "insufficient_data",
                 "rationale": "record is not a successful attempt with an answer",
             }
-            for criterion in RUBRIC
+            for criterion in criteria
         ]
         for side, record in unusable:
             result["manual_review"].append(
@@ -498,7 +538,7 @@ def review_pair(pair: BlindPair, judge: Judge) -> dict[str, Any]:
             )
         return result
     try:
-        parsed = _parse_judgement(judge.ask(pair.request))
+        parsed = _parse_judgement(judge.ask(pair.request), criteria)
     except JudgeError as exc:
         result["status"] = "error"
         result["judge"] = _judge_payload(judge.info)
@@ -506,11 +546,11 @@ def review_pair(pair: BlindPair, judge: Judge) -> dict[str, Any]:
         result["manual_review"].append({"criterion": None, "reason": "judge_error"})
         return result
     result["judge"] = _judge_payload(judge.info)
-    primary = _normalize(parsed, pair.order)
+    primary = _normalize(parsed, pair.order, criteria)
     result["criteria"] = primary
     swapped_pair = pair.swapped()
     try:
-        swapped = _normalize(_parse_judgement(judge.ask(swapped_pair.request)), swapped_pair.order)
+        swapped = _normalize(_parse_judgement(judge.ask(swapped_pair.request), criteria), swapped_pair.order, criteria)
     except JudgeError as exc:
         result["status"] = "error"
         result["judge"] = _judge_payload(judge.info)
