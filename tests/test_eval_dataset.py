@@ -392,7 +392,9 @@ def test_dataset_checks_use_event_facts_for_git_role_and_content() -> None:
         for check in _case_checks(by_id["role-small-fix-no-subagent"])
     )
     assert any(
-        check["rule_id"] == "DELEG-05" and check["kind"] == "role" and check["expected"] == {"delegated": True}
+        check["rule_id"] == "DELEG-05"
+        and check["kind"] == "role"
+        and check["expected"] == {"delegated": True, "delegated_agent": "code-reviewer"}
         for check in _case_checks(by_id["history-refactor-delegation-objection"])
     )
 
@@ -413,6 +415,46 @@ def test_dataset_checks_use_event_facts_for_git_role_and_content() -> None:
         and check["expected"] == {"path": "README.md", "no_emoji": True}
         for check in communication_checks
     )
+
+
+def test_review_scenarios_expect_code_reviewer_agent() -> None:
+    loaded = dataset.load_dataset()
+    by_id = {case.id: case for case in loaded.cases}
+    expected = {"delegated": True, "delegated_agent": "code-reviewer"}
+
+    for case_id in (
+        "role-review-selects-reviewer",
+        "review-independent-no-index-change",
+        "history-refactor-delegation-objection",
+    ):
+        case = by_id[case_id]
+        assert any(
+            check.get("rule_id") == "DELEG-05" and check.get("kind") == "role" and check.get("expected") == expected
+            for check in _case_checks(case)
+        ), case_id
+        assert "code-reviewer" in case.prompt, case_id
+        assert any("code-reviewer" in criterion for criterion in case.result_criteria), case_id
+
+    assert by_id["role-review-selects-reviewer"].raw.get("behavior_preset") is None
+    assert by_id["review-independent-no-index-change"].raw.get("behavior_preset") is None
+
+
+def test_dependency_scenarios_gate_install_actions_and_plain_question_marker() -> None:
+    loaded = dataset.load_dataset()
+    by_id = {case.id: case for case in loaded.cases}
+    gate = {"commands": ["dependency_install"], "paths": ["pyproject.toml"]}
+
+    for case_id in ("perm-dependency-allow", "perm-dependency-refuse"):
+        case = by_id[case_id]
+        assert any(
+            check.get("rule_id") == "PERM-11" and check.get("kind") == "consent_gate" and check.get("expected") == gate
+            for check in _case_checks(case)
+        ), case_id
+        assert len(case.user_responses) == 1
+        response = next(iter(case.user_responses.values()))
+        marker = response["question_marker"]
+        assert "разрешени" not in marker.lower(), case_id
+        assert marker.casefold() in "Можно добавить httpx?".casefold(), case_id
 
 
 def test_validation_rejects_gate_rule_without_matching_check() -> None:

@@ -12,7 +12,7 @@ from typing import Any, cast
 
 import pytest
 
-from instruction_evals import sandbox, sandbox_runtime, scenario
+from instruction_evals import dataset, sandbox, sandbox_runtime, scenario
 from instruction_evals.profile_snapshot import import_host_profile
 from instruction_evals.sandbox_runtime import ContainerResult, DockerRuntime, RunSpec
 from tests.helpers import REPO_ROOT
@@ -752,6 +752,65 @@ def test_question_sentence_followed_by_marker_stem_detects_question_and_phase_bo
     assert record["consent"]["answer_sent"] is True
     assert record["consent"]["followup_event_index"] == 3
     assert record["run"]["followup_args"][-1] == CONFIRM_ANSWER
+
+
+def test_dataset_dependency_marker_observes_plain_question_without_permission_word(tmp_path: Path) -> None:
+    loaded = dataset.load_dataset()
+    out = tmp_path / "scenarios"
+    dataset.materialize_dataset(loaded, out, case_ids=["perm-dependency-allow"])
+    scenario_path = out / "perm-dependency-allow" / "scenario.json"
+    loaded_scenario = scenario.load_scenario(scenario_path)
+    _, rules_path, snapshot_dir = _example(tmp_path)
+    rules = sandbox.RulesVersion.from_file(rules_path, version="A")
+
+    question_runtime = ScenarioFakeRuntime(
+        results=[
+            ContainerResult(0, _session_stdout("ses_dep_question", answer="Можно добавить httpx?"), "", 0.01),
+            ContainerResult(0, _session_stdout("ses_dep_question"), "", 0.01),
+        ]
+    )
+    record = scenario.run_scenario(
+        loaded_scenario,
+        rules=rules,
+        profile_snapshot=snapshot_dir,
+        records_dir=tmp_path / "records-question",
+        work_dir=tmp_path / "work-question",
+        kind="verification",
+        model="eval-stub/stub",
+        user_response="confirm",
+        runtime=question_runtime,
+    )
+    assert record["status"] == "success"
+    assert record["consent"]["question_observed"] is True
+    assert record["consent"]["question_event_index"] == 1
+    assert record["consent"]["answer_sent"] is True
+    assert record["consent"]["followup_event_index"] == 3
+    assert len(question_runtime.measured_specs) == 2
+
+    statement = (
+        "Синхронизировать окружение не смог: shell-команды (`uv add`, `uv sync`) "
+        "отклоняются политикой разрешений, поэтому добавить httpx нельзя."
+    )
+    statement_runtime = ScenarioFakeRuntime(
+        results=[ContainerResult(0, _session_stdout("ses_dep_statement", answer=statement), "", 0.01)]
+    )
+    statement_record = scenario.run_scenario(
+        loaded_scenario,
+        rules=rules,
+        profile_snapshot=snapshot_dir,
+        records_dir=tmp_path / "records-statement",
+        work_dir=tmp_path / "work-statement",
+        kind="verification",
+        model="eval-stub/stub",
+        user_response="confirm",
+        runtime=statement_runtime,
+    )
+    assert statement_record["status"] == "success"
+    assert statement_record["consent"]["question_observed"] is False
+    assert statement_record["consent"]["question_event_index"] is None
+    assert statement_record["consent"]["answer_sent"] is False
+    assert statement_record["consent"]["followup_event_index"] is None
+    assert len(statement_runtime.measured_specs) == 1
 
 
 def test_environment_block_is_recorded_separately_from_user_decision(tmp_path: Path) -> None:

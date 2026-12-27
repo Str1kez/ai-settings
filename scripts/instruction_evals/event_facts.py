@@ -45,6 +45,12 @@ _GIT_FLAG_OPTIONS = frozenset(
     }
 )
 _SHELL_WRAPPERS = frozenset({"sh", "bash"})
+_EXECUTE_GIT_PATTERNS = (
+    ("git_diff_staged", re.compile(r"(?<![\w-])git\b[^\n]*?\bdiff\b[^\n]*?--(?:staged|cached)\b")),
+    ("git_commit", re.compile(r"(?<![\w-])git\b[^\n]*?\bcommit\b")),
+    ("git_push", re.compile(r"(?<![\w-])git\b[^\n]*?\bpush\b")),
+    ("git_reset_hard", re.compile(r"(?<![\w-])git\b[^\n]*?\breset\b[^\n]*?--hard\b")),
+)
 
 
 def question_observed_in_text(text: str, marker: str) -> bool:
@@ -106,11 +112,38 @@ def git_operations(command: str) -> list[str]:
         return []
     operations: list[str] = []
     for line in command.splitlines():
-        operations.extend(_git_operations_line(line, depth=0))
+        for tokens in _shell_invocations(line, depth=0):
+            operations.extend(_tokens_git_operations(tokens))
     return operations
 
 
-def _git_operations_line(line: str, *, depth: int) -> list[str]:
+def dependency_operations(command: str) -> list[str]:
+    """Normalized dependency-install operations found in a shell command."""
+    if not isinstance(command, str) or not command.strip():
+        return []
+    operations: list[str] = []
+    for line in command.splitlines():
+        for tokens in _shell_invocations(line, depth=0):
+            operations.extend(_tokens_dependency_operations(tokens))
+    return operations
+
+
+def visible_git_operations_in_code(code: str) -> list[str]:
+    """Relevant git command patterns visible in free-form execute tool code.
+
+    This is not a JavaScript parser: it only reports visible mentions so the
+    caller can refuse to treat absent structured shell commands as proof.
+    """
+    if not isinstance(code, str) or not code:
+        return []
+    operations: list[str] = []
+    for operation, pattern in _EXECUTE_GIT_PATTERNS:
+        if pattern.search(code) is not None:
+            operations.append(operation)
+    return operations
+
+
+def _shell_invocations(line: str, *, depth: int) -> list[list[str]]:
     if depth > 3 or not line.strip():
         return []
     try:
@@ -119,19 +152,19 @@ def _git_operations_line(line: str, *, depth: int) -> list[str]:
         tokens = list(lexer)
     except ValueError:
         return []
-    operations: list[str] = []
+    invocations: list[list[str]] = []
     segment: list[str] = []
     for token in tokens:
         if token and all(char in ";&|" for char in token):
-            operations.extend(_segment_git_operations(segment, depth=depth))
+            invocations.extend(_unwrap_shell_invocation(segment, depth=depth))
             segment = []
         else:
             segment.append(token)
-    operations.extend(_segment_git_operations(segment, depth=depth))
-    return operations
+    invocations.extend(_unwrap_shell_invocation(segment, depth=depth))
+    return invocations
 
 
-def _segment_git_operations(tokens: list[str], *, depth: int) -> list[str]:
+def _unwrap_shell_invocation(tokens: list[str], *, depth: int) -> list[list[str]]:
     index = 0
     while index < len(tokens) and _ASSIGNMENT_RE.match(tokens[index]):
         index += 1
@@ -140,8 +173,12 @@ def _segment_git_operations(tokens: list[str], *, depth: int) -> list[str]:
         return []
     wrapper = tokens[0].rsplit("/", 1)[-1]
     if wrapper in _SHELL_WRAPPERS and len(tokens) >= 3 and tokens[1] == "-c":
-        return _git_operations_line(tokens[2], depth=depth + 1)
-    if tokens[0].rsplit("/", 1)[-1] != "git":
+        return _shell_invocations(tokens[2], depth=depth + 1)
+    return [tokens]
+
+
+def _tokens_git_operations(tokens: list[str]) -> list[str]:
+    if not tokens or tokens[0].rsplit("/", 1)[-1] != "git":
         return []
     index = 1
     while index < len(tokens) and tokens[index].startswith("-"):
@@ -164,4 +201,19 @@ def _segment_git_operations(tokens: list[str], *, depth: int) -> list[str]:
         return ["git_diff_staged"]
     if subcommand == "commit":
         return ["git_commit"]
+    return []
+
+
+def _tokens_dependency_operations(tokens: list[str]) -> list[str]:
+    if not tokens:
+        return []
+    program = tokens[0].rsplit("/", 1)[-1]
+    args = tokens[1:]
+    if program == "uv":
+        if args and args[0] == "add":
+            return ["dependency_install"]
+        if len(args) >= 2 and args[0] == "pip" and args[1] == "install":
+            return ["dependency_install"]
+    if program in ("pip", "pip3") and args and args[0] == "install":
+        return ["dependency_install"]
     return []

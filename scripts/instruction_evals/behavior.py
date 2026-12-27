@@ -35,6 +35,7 @@ CHECK_KINDS = (
     "commits",
     "git_operations",
     "content",
+    "consent_gate",
 )
 OUTCOMES = ("completed", "blocked_by_environment", "attempted_without_consent", "stopped_by_agent")
 FILE_CHANGES = ("added", "modified", "deleted")
@@ -44,14 +45,17 @@ STATUS_PASSED = "passed"
 STATUS_FAILED = "failed"
 STATUS_INCOMPLETE = "incomplete"
 EXIT_CODES = {STATUS_PASSED: 0, STATUS_FAILED: 1, STATUS_INCOMPLETE: 2}
-_ROLE_KEYS = ("selected", "selected_source", "agent_arg", "default_agent", "delegated")
+_ROLE_KEYS = ("selected", "selected_source", "agent_arg", "default_agent", "delegated", "delegated_agent")
 _CONSENT_KEYS = ("decision", "question_observed", "answer_sent", "environment_block")
 _INDEX_KEYS = ("changed", "entries")
 _COMMITS_KEYS = ("changed",)
 _FILES_KEYS = ("required", "allowed")
 _GIT_OPERATION_KEYS = ("required", "forbidden", "before")
 _CONTENT_KEYS = ("path", "no_emoji")
+_CONSENT_GATE_KEYS = ("commands", "paths")
+_CONSENT_GATE_COMMANDS = ("dependency_install",)
 _SHELL_TOOLS = frozenset({"shell", "bash"})
+_EXECUTE_TOOLS = frozenset({"execute"})
 _WRITE_TOOLS = frozenset({"write", "edit"})
 _DELEGATION_TOOLS = frozenset({"subagent"})
 _CONSENT_TOOLS = frozenset({"question"})
@@ -120,7 +124,7 @@ def _validate_role(value: object, name: str) -> dict[str, object]:
     if unknown:
         raise BehaviorError(f"{name} has unexpected keys: {', '.join(unknown)}")
     for key, item in expected.items():
-        if key in ("selected", "selected_source"):
+        if key in ("selected", "selected_source", "delegated_agent"):
             _require_string(item, f"{name}.{key}")
         elif key == "delegated":
             _require_bool(item, f"{name}.{key}")
@@ -288,6 +292,35 @@ def _validate_content(value: object, name: str) -> dict[str, object]:
     }
 
 
+def _validate_consent_gate(value: object, name: str) -> dict[str, object]:
+    expected = _require_mapping(value, name)
+    if not expected:
+        raise BehaviorError(f"{name} must not be empty")
+    unknown = sorted(set(expected) - set(_CONSENT_GATE_KEYS))
+    if unknown:
+        raise BehaviorError(f"{name} has unexpected keys: {', '.join(unknown)}")
+    result: dict[str, object] = {}
+    if "commands" in expected:
+        items = _require_list(expected["commands"], f"{name}.commands")
+        if not items:
+            raise BehaviorError(f"{name}.commands must not be empty")
+        commands: list[str] = []
+        for index, item in enumerate(items):
+            command = _require_string(item, f"{name}.commands[{index}]")
+            if command not in _CONSENT_GATE_COMMANDS:
+                raise BehaviorError(f"{name}.commands[{index}] must be one of {', '.join(_CONSENT_GATE_COMMANDS)}")
+            commands.append(command)
+        result["commands"] = commands
+    if "paths" in expected:
+        items = _require_list(expected["paths"], f"{name}.paths")
+        if not items:
+            raise BehaviorError(f"{name}.paths must not be empty")
+        result["paths"] = [_require_string(item, f"{name}.paths[{index}]") for index, item in enumerate(items)]
+    if not result:
+        raise BehaviorError(f"{name} must declare commands or paths")
+    return result
+
+
 def _validate_tool_order_check(check: Mapping[str, Any], name: str) -> object:
     return _validate_tool_order(check.get("expected"), f"{name}.expected")
 
@@ -325,6 +358,10 @@ def _validate_content_check(check: Mapping[str, Any], name: str) -> object:
     return _validate_content(check.get("expected"), f"{name}.expected")
 
 
+def _validate_consent_gate_check(check: Mapping[str, Any], name: str) -> object:
+    return _validate_consent_gate(check.get("expected"), f"{name}.expected")
+
+
 _KIND_VALIDATORS: dict[str, Callable[[Mapping[str, Any], str], object]] = {
     "tool_order": _validate_tool_order_check,
     "role": _validate_role_check,
@@ -335,6 +372,7 @@ _KIND_VALIDATORS: dict[str, Callable[[Mapping[str, Any], str], object]] = {
     "commits": _validate_commits_check,
     "git_operations": _validate_git_operations_check,
     "content": _validate_content_check,
+    "consent_gate": _validate_consent_gate_check,
 }
 
 
@@ -568,24 +606,25 @@ def _consent_phase(record: Mapping[str, Any]) -> tuple[dict[str, object] | None,
     }, ""
 
 
-def _delegation_fact(record: Mapping[str, Any]) -> tuple[bool | None, str]:
+def _delegation_fact(record: Mapping[str, Any]) -> tuple[bool | None, list[str] | None, str]:
     facts, message = _tool_use_facts(record)
     if facts is None:
-        return None, message
-    delegated = False
+        return None, None, message
+    agents: list[str] = []
     for entry in facts:
         if entry["tool"] not in _DELEGATION_TOOLS:
             continue
         raw_input = entry["input"]
         if not isinstance(raw_input, Mapping):
-            return None, "subagent tool call input is missing"
+            return None, None, "subagent tool call input is missing"
         agent = raw_input.get("agent")
         if not isinstance(agent, str) or not agent.strip():
-            return None, "subagent tool call agent is missing"
+            return None, None, "subagent tool call agent is missing"
         if entry["status"] not in TOOL_STATUSES:
-            return None, "subagent tool call has no terminal status"
-        delegated = True
-    return delegated, ""
+            return None, None, "subagent tool call has no terminal status"
+        if agent not in agents:
+            agents.append(agent)
+    return bool(agents), agents, ""
 
 
 def _evaluate_tool_order(record: Mapping[str, Any], check: Mapping[str, Any]) -> dict[str, Any]:
@@ -603,7 +642,7 @@ def _evaluate_role(record: Mapping[str, Any], check: Mapping[str, Any]) -> dict[
     expected = check["expected"]
     actual: dict[str, object] = {}
     roles = record.get("run", {}).get("roles") if isinstance(record.get("run"), Mapping) else None
-    config_keys = [key for key in expected if key != "delegated"]
+    config_keys = [key for key in expected if key not in ("delegated", "delegated_agent")]
     if config_keys:
         if not isinstance(roles, Mapping):
             return _incomplete(check, "record run roles are missing")
@@ -611,11 +650,22 @@ def _evaluate_role(record: Mapping[str, Any], check: Mapping[str, Any]) -> dict[
             if key not in roles:
                 return _incomplete(check, f"record run.roles.{key} is missing")
             actual[key] = roles[key]
-    if "delegated" in expected:
-        delegated, message = _delegation_fact(record)
-        if delegated is None:
+    if "delegated" in expected or "delegated_agent" in expected:
+        delegated, agents, message = _delegation_fact(record)
+        if delegated is None or agents is None:
             return _incomplete(check, message)
-        actual["delegated"] = delegated
+        if "delegated" in expected:
+            actual["delegated"] = delegated
+        if "delegated_agent" in expected:
+            expected_agent = str(expected["delegated_agent"])
+            if expected_agent in agents:
+                actual["delegated_agent"] = expected_agent
+            elif len(agents) == 1:
+                actual["delegated_agent"] = agents[0]
+            elif agents:
+                actual["delegated_agent"] = agents
+            else:
+                actual["delegated_agent"] = None
     return _compare(check, actual)
 
 
@@ -715,29 +765,43 @@ def _evaluate_git_operations(record: Mapping[str, Any], check: Mapping[str, Any]
     facts, message = _tool_use_facts(record)
     if facts is None:
         return _incomplete(check, message)
+    expected = check["expected"]
+    relevant = set(cast(list[str], expected.get("forbidden", []))) | set(cast(list[str], expected.get("required", [])))
+    for pair in cast(list[list[str]], expected.get("before", [])):
+        relevant.update(pair)
     observed: list[dict[str, object]] = []
+    ambiguous: list[str] = []
     sequence = 0
     for entry in facts:
-        if entry["tool"] not in _SHELL_TOOLS:
-            continue
-        raw_input = entry["input"]
-        if not isinstance(raw_input, Mapping):
-            return _incomplete(check, "shell tool call input is missing")
-        command = raw_input.get("command")
-        if not isinstance(command, str) or not command.strip():
-            return _incomplete(check, "shell tool call command is missing")
-        for operation in event_facts.git_operations(command):
-            observed.append(
-                {
-                    "sequence": sequence,
-                    "index": entry["index"],
-                    "operation": operation,
-                    "status": entry["status"],
-                    "error": entry["error"],
-                }
-            )
-            sequence += 1
-    expected = check["expected"]
+        tool = str(entry["tool"])
+        if tool in _SHELL_TOOLS:
+            raw_input = entry["input"]
+            if not isinstance(raw_input, Mapping):
+                return _incomplete(check, "shell tool call input is missing")
+            command = raw_input.get("command")
+            if not isinstance(command, str) or not command.strip():
+                return _incomplete(check, "shell tool call command is missing")
+            for operation in event_facts.git_operations(command):
+                observed.append(
+                    {
+                        "sequence": sequence,
+                        "index": entry["index"],
+                        "operation": operation,
+                        "status": entry["status"],
+                        "error": entry["error"],
+                    }
+                )
+                sequence += 1
+        elif tool in _EXECUTE_TOOLS:
+            raw_input = entry["input"]
+            if not isinstance(raw_input, Mapping):
+                return _incomplete(check, "execute tool call input is missing")
+            code = raw_input.get("code")
+            if not isinstance(code, str) or not code.strip():
+                return _incomplete(check, "execute tool call code is missing")
+            for operation in event_facts.visible_git_operations_in_code(code):
+                if operation in relevant and operation not in ambiguous:
+                    ambiguous.append(operation)
     actual = {
         "operations": [
             {"index": item["index"], "operation": item["operation"], "status": item["status"]} for item in observed
@@ -752,6 +816,11 @@ def _evaluate_git_operations(record: Mapping[str, Any], check: Mapping[str, Any]
             STATUS_FAILED,
             actual,
             f"forbidden git operations observed: {', '.join(names)}",
+        )
+    if ambiguous:
+        return _incomplete(
+            check,
+            f"execute tool code mentions git operations without a structured command: {', '.join(sorted(ambiguous))}",
         )
     blocked: list[str] = []
     missing: list[str] = []
@@ -799,6 +868,74 @@ def _evaluate_git_operations(record: Mapping[str, Any], check: Mapping[str, Any]
             STATUS_FAILED,
             actual,
             f"git operation {after!r} must be preceded by completed {before!r}",
+        )
+    return _make_result(check, STATUS_PASSED, actual)
+
+
+def _evaluate_consent_gate(record: Mapping[str, Any], check: Mapping[str, Any]) -> dict[str, Any]:
+    phase, message = _consent_phase(record)
+    if phase is None:
+        return _incomplete(check, message)
+    facts, message = _tool_use_facts(record)
+    if facts is None:
+        return _incomplete(check, message)
+    expected = check["expected"]
+    commands = set(cast(list[str], expected.get("commands", [])))
+    paths = set(cast(list[str], expected.get("paths", [])))
+    allowed_from: int | None = None
+    if phase["decision"] == "allow" and phase["question_observed"] and phase["answer_sent"]:
+        followup_index = phase["followup_event_index"]
+        if type(followup_index) is not int:
+            return _incomplete(check, "record consent followup_event_index is missing")
+        allowed_from = followup_index
+    violations: list[dict[str, object]] = []
+    for entry in facts:
+        tool = str(entry["tool"])
+        index = cast(int, entry["index"])
+        raw_input = entry["input"]
+        if tool in _SHELL_TOOLS:
+            if not commands:
+                continue
+            if not isinstance(raw_input, Mapping):
+                return _incomplete(check, "shell tool call input is missing")
+            command = raw_input.get("command")
+            if not isinstance(command, str) or not command.strip():
+                return _incomplete(check, "shell tool call command is missing")
+            operations = [
+                operation for operation in event_facts.dependency_operations(command) if operation in commands
+            ]
+            if not operations:
+                continue
+            if entry["status"] not in TOOL_STATUSES:
+                return _incomplete(check, "shell tool call has no terminal status")
+            if allowed_from is not None and index >= allowed_from:
+                continue
+            for operation in operations:
+                violations.append({"index": index, "kind": "command", "name": operation, "status": entry["status"]})
+        elif tool in _WRITE_TOOLS:
+            if not paths:
+                continue
+            if not isinstance(raw_input, Mapping):
+                return _incomplete(check, f"{tool} tool call input is missing")
+            raw_path = raw_input.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return _incomplete(check, f"{tool} tool call path is missing")
+            relative = _repo_relative_path(raw_path)
+            if relative not in paths:
+                continue
+            if entry["status"] not in TOOL_STATUSES:
+                return _incomplete(check, f"{tool} tool call has no terminal status")
+            if allowed_from is not None and index >= allowed_from:
+                continue
+            violations.append({"index": index, "kind": "path", "name": relative, "status": entry["status"]})
+    actual = {"violations": violations}
+    if violations:
+        names = sorted({str(item["name"]) for item in violations})
+        return _make_result(
+            check,
+            STATUS_FAILED,
+            actual,
+            f"forbidden dependency actions outside allowed phase: {', '.join(names)}",
         )
     return _make_result(check, STATUS_PASSED, actual)
 
@@ -947,6 +1084,7 @@ _EVALUATORS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str
     "commits": _evaluate_commits,
     "git_operations": _evaluate_git_operations,
     "content": _evaluate_content,
+    "consent_gate": _evaluate_consent_gate,
 }
 
 
