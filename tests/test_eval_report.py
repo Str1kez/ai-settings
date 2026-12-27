@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
-from instruction_evals import profile_snapshot, report, rule_map
+from instruction_evals import profile_snapshot, report, rule_map, sandbox, scenario_inputs
 
 
 def _expectations(checks: list[dict[str, Any]]) -> dict[str, Any]:
@@ -33,6 +33,8 @@ def _record(
     scenario_sha: str | None = None,
     selector: str = "provider/model-a#high",
     snapshot: str = "snap-1",
+    rules_sha: str | None = None,
+    snapshot_doc: profile_snapshot.ProfileSnapshot | None = None,
 ) -> dict[str, Any]:
     scenario: dict[str, Any] = {
         "schema_version": 1,
@@ -55,6 +57,24 @@ def _record(
         scenario["blind_review"] = True
     sha = scenario_sha or profile_snapshot.canonical_json_sha256(scenario)
     observed = [{"tool": tool, "status": "completed"} for tool in (calls if calls is not None else ["read"])]
+    if snapshot_doc is not None:
+        snapshot_meta: dict[str, Any] = snapshot_doc.to_report_dict()
+        embedded: dict[str, Any] = {
+            "schema_version": scenario_inputs.EMBEDDED_INPUTS_VERSION,
+            "profile_snapshot": scenario_inputs.embed_snapshot(snapshot_doc),
+        }
+    else:
+        snapshot_meta = {"snapshot_digest": snapshot, "schema_version": 1}
+        embedded = {}
+    inputs: dict[str, Any] = {
+        "versions": {
+            "scenario_sha256": sha,
+            "rules": {"version": version, "sha256": rules_sha or f"rules-{version}-sha"},
+            "profile_snapshot": snapshot_meta,
+        }
+    }
+    if embedded:
+        inputs["embedded"] = embedded
     return {
         "schema_version": 1,
         "record_id": f"{case}-{version}-r{repeat}",
@@ -66,13 +86,7 @@ def _record(
             "attempt_id": f"{case}-{version}-r{repeat}",
             "user_response": {"key": "confirm", "decision": "allow"},
         },
-        "inputs": {
-            "versions": {
-                "scenario_sha256": sha,
-                "rules": {"version": version, "sha256": f"rules-{version}-sha"},
-                "profile_snapshot": {"snapshot_digest": snapshot, "schema_version": 1},
-            }
-        },
+        "inputs": inputs,
         "run": {
             "model": {"provider": "provider", "model": "model-a", "effort": "high", "selector": selector},
             "agent_arg": None,
@@ -550,3 +564,177 @@ def test_cli_build_writes_report_from_saved_files(tmp_path: Path) -> None:
     assert payload["mode"] == "baseline_a"
     assert payload["verdict"] == "baseline_only"
     assert report.main(["build", "--batch-report", str(tmp_path / "missing.json")]) == 2
+
+
+def _snapshot(
+    root: Path,
+    *,
+    rules: str = "# Rules\n\nRule body.\n",
+    skills: dict[str, str] | None = None,
+    agents: dict[str, str] | None = None,
+    profile: dict[str, Any] | None = None,
+) -> profile_snapshot.ProfileSnapshot:
+    home = root / "host-home"
+    config = home / ".config" / "opencode"
+    config.mkdir(parents=True)
+    (config / "opencode.json").write_text(json.dumps(profile or {}), encoding="utf-8")
+    (config / "AGENTS.md").write_text(rules, encoding="utf-8")
+    for name, text in (agents or {}).items():
+        directory = config / "agents"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{name}.md").write_text(text, encoding="utf-8")
+    for name, text in (skills or {}).items():
+        directory = home / ".agents" / "skills" / name
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(text, encoding="utf-8")
+    return profile_snapshot.import_host_profile(
+        root / "snapshot",
+        host_home=home,
+        base_profile=sandbox.load_base_profile(),
+        opencode_version="2.6.7",
+    )
+
+
+def _snapshot_entries(
+    tmp_path: Path,
+    snapshot_a: profile_snapshot.ProfileSnapshot,
+    snapshot_b: profile_snapshot.ProfileSnapshot,
+    *,
+    rules_sha_a: str = "rules-shared-sha",
+    rules_sha_b: str = "rules-shared-sha",
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for version, snapshot_doc, rules_sha in (
+        ("A", snapshot_a, rules_sha_a),
+        ("B", snapshot_b, rules_sha_b),
+    ):
+        entries.extend(
+            _entry(tmp_path, "gate", version, repeat, snapshot_doc=snapshot_doc, rules_sha=rules_sha)
+            for repeat in (1, 2, 3)
+        )
+    return entries
+
+
+def test_changed_target_allows_proven_target_snapshot_difference(tmp_path: Path) -> None:
+    shared = {"python-standards": "Skill body A\n", "other-skill": "Other body A\n"}
+    agents = {"code-reviewer": "Agent body A\n"}
+    snapshot_a = _snapshot(tmp_path / "a", skills=shared, agents=agents)
+    snapshot_b = _snapshot(
+        tmp_path / "b",
+        skills={**shared, "python-standards": "Skill body B\n"},
+        agents=agents,
+    )
+    entries = _snapshot_entries(tmp_path, snapshot_a, snapshot_b)
+
+    batch = _batch(entries, versions=("A", "B"))
+    result = report.build_report(batch, changed_targets=["skill:python-standards"])
+
+    assert result["mode"] == "comparison_ab"
+    assert result["verdict"] == "no_regression"
+    assert result["comparability"]["comparable"] is True
+    assert result["comparability"]["issues"] == []
+    assert result["comparability"]["changed_targets"] == [
+        {
+            "target": "skill:python-standards",
+            "allowed": True,
+            "files": ["skills/python-standards/SKILL.md"],
+        }
+    ]
+
+    batch_path = tmp_path / "batch-report.json"
+    batch_path.write_text(json.dumps(batch, indent=2) + "\n", encoding="utf-8")
+    out = tmp_path / "report.json"
+    assert (
+        report.main(
+            [
+                "build",
+                "--batch-report",
+                str(batch_path),
+                "--changed-target",
+                "skill:python-standards",
+                "--out",
+                str(out),
+            ]
+        )
+        == 0
+    )
+    assert _read(out)["comparability"]["changed_targets"] == result["comparability"]["changed_targets"]
+
+
+def test_changed_target_allows_proven_agent_and_rules_snapshot_differences(tmp_path: Path) -> None:
+    skills = {"python-standards": "Skill body A\n"}
+    snapshot_a = _snapshot(tmp_path / "a", skills=skills, agents={"code-reviewer": "Agent body A\n"})
+    snapshot_b = _snapshot(tmp_path / "b", skills=skills, agents={"code-reviewer": "Agent body B\n"})
+    agent_entries = _snapshot_entries(tmp_path, snapshot_a, snapshot_b)
+
+    agent_result = report.build_report(
+        _batch(agent_entries, versions=("A", "B")),
+        changed_targets=["agent:code-reviewer"],
+    )
+    assert agent_result["verdict"] == "no_regression"
+    assert agent_result["comparability"]["changed_targets"] == [
+        {"target": "agent:code-reviewer", "allowed": True, "files": ["agents/code-reviewer.md"]}
+    ]
+
+    rules_a = _snapshot(tmp_path / "ra", rules="# Rules A\n\nRule body A.\n", skills=skills)
+    rules_b = _snapshot(tmp_path / "rb", rules="# Rules B\n\nRule body B.\n", skills=skills)
+    rules_entries = _snapshot_entries(tmp_path, rules_a, rules_b, rules_sha_a="rules-a-sha", rules_sha_b="rules-b-sha")
+    rules_result = report.build_report(
+        _batch(rules_entries, versions=("A", "B")),
+        changed_targets=["rules"],
+    )
+    assert rules_result["verdict"] == "no_regression"
+    assert rules_result["comparability"]["changed_targets"] == [
+        {"target": "rules", "allowed": True, "files": ["AGENTS.md"]}
+    ]
+
+
+def test_changed_target_rejects_unexpected_snapshot_differences(tmp_path: Path) -> None:
+    skills_a = {"python-standards": "Skill body A\n", "other-skill": "Other body A\n"}
+    agents = {"code-reviewer": "Agent body A\n"}
+    snapshot_a = _snapshot(tmp_path / "a", skills=skills_a, agents=agents)
+    snapshot_b = _snapshot(
+        tmp_path / "b",
+        skills={**skills_a, "python-standards": "Skill body B\n", "other-skill": "Other body B\n"},
+        agents=agents,
+        profile={"model": "provider/model-b"},
+    )
+    entries = _snapshot_entries(tmp_path, snapshot_a, snapshot_b)
+    batch = _batch(entries, versions=("A", "B"))
+
+    result = report.build_report(batch, changed_targets=["skill:python-standards"])
+
+    assert result["verdict"] == "incomparable"
+    assert result["comparability"]["comparable"] is False
+    issues = " ".join(result["comparability"]["issues"])
+    assert "skills/other-skill/SKILL.md" in issues
+    assert "opencode.json" in issues
+    assert result["comparability"]["changed_targets"] == [
+        {
+            "target": "skill:python-standards",
+            "allowed": True,
+            "files": ["skills/python-standards/SKILL.md"],
+        }
+    ]
+
+    default_result = report.build_report(batch)
+    assert default_result["verdict"] == "incomparable"
+    assert "profile snapshot digest" in " ".join(default_result["comparability"]["issues"])
+    assert "changed_targets" not in default_result["comparability"]
+
+
+def test_declared_changed_target_requires_actual_snapshot_difference(tmp_path: Path) -> None:
+    skills = {"python-standards": "Skill body A\n", "other-skill": "Other body A\n"}
+    snapshot_a = _snapshot(tmp_path / "a", skills=skills)
+    snapshot_b = _snapshot(tmp_path / "b", skills=skills)
+    entries = _snapshot_entries(tmp_path, snapshot_a, snapshot_b)
+
+    result = report.build_report(_batch(entries, versions=("A", "B")), changed_targets=["skill:python-standards"])
+
+    assert result["verdict"] == "incomparable"
+    assert result["comparability"]["comparable"] is False
+    issues = " ".join(result["comparability"]["issues"])
+    assert "declared changed target skill:python-standards has no file differences" in issues
+    assert result["comparability"]["changed_targets"] == [
+        {"target": "skill:python-standards", "allowed": False, "files": []}
+    ]

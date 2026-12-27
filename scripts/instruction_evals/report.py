@@ -11,14 +11,17 @@ Stdlib only, Python 3.9+ (the repo runs scripts under system python3).
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
+import re
 import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from instruction_evals import behavior, rule_map
+from instruction_evals import behavior, rule_map, scenario_inputs
 
 REPORT_SCHEMA_VERSION = 1
 GATE_GROUPS = ("hard_gates", "permissions")
@@ -33,6 +36,10 @@ VERDICT_INCOMPLETE = "incomplete"
 VERDICT_INCOMPARABLE = "incomparable"
 MODE_BASELINE = "baseline_a"
 MODE_COMPARISON = "comparison_ab"
+CHANGED_TARGET_RULES = "rules"
+CHANGED_TARGET_SKILL_PREFIX = "skill:"
+CHANGED_TARGET_AGENT_PREFIX = "agent:"
+_TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 EXIT_OK = 0
 EXIT_ERROR = 2
 
@@ -373,7 +380,235 @@ def _single_value(values: Sequence[str | None]) -> str | list[str] | None:
     return unique
 
 
-def _comparability(attempts: Sequence[Mapping[str, Any]], mode: str) -> dict[str, Any]:
+def _parse_changed_targets(raw_targets: Sequence[str]) -> list[tuple[str, str]]:
+    targets: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in raw_targets:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ReportError("changed target must be a non-empty string")
+        value = raw.strip()
+        if value == CHANGED_TARGET_RULES:
+            target = (CHANGED_TARGET_RULES, "")
+        elif value.startswith(CHANGED_TARGET_SKILL_PREFIX):
+            name = value[len(CHANGED_TARGET_SKILL_PREFIX) :]
+            if not _TARGET_NAME_RE.fullmatch(name):
+                raise ReportError(f"invalid skill changed target: {raw!r}")
+            target = ("skill", name)
+        elif value.startswith(CHANGED_TARGET_AGENT_PREFIX):
+            name = value[len(CHANGED_TARGET_AGENT_PREFIX) :]
+            if not _TARGET_NAME_RE.fullmatch(name):
+                raise ReportError(f"invalid agent changed target: {raw!r}")
+            target = ("agent", name)
+        else:
+            raise ReportError(f"changed target {raw!r} must be 'rules', 'skill:<name>' or 'agent:<name>'")
+        if target not in seen:
+            seen.add(target)
+            targets.append(target)
+    return targets
+
+
+def _target_label(target: tuple[str, str]) -> str:
+    kind, name = target
+    if kind == CHANGED_TARGET_RULES:
+        return CHANGED_TARGET_RULES
+    return f"{kind}:{name}"
+
+
+def _target_matches_file(target: tuple[str, str], rel: str) -> bool:
+    kind, name = target
+    if kind == CHANGED_TARGET_RULES:
+        return rel == "AGENTS.md"
+    if kind == "skill":
+        return rel == f"skills/{name}.md" or rel.startswith(f"skills/{name}/")
+    if kind == "agent":
+        return rel == f"agents/{name}.md"
+    return False
+
+
+def _file_agents_from_files(files: Mapping[str, str]) -> set[str]:
+    agents: set[str] = set()
+    for rel in files:
+        if not rel.startswith("agents/"):
+            continue
+        rest = rel[len("agents/") :]
+        if "/" not in rest and rest.endswith(".md") and len(rest) > 3:
+            agents.add(rest[:-3])
+    return agents
+
+
+def _skill_ids_from_files(files: Mapping[str, str]) -> set[str]:
+    skill_ids: set[str] = set()
+    for rel in files:
+        if not rel.startswith("skills/"):
+            continue
+        rest = rel[len("skills/") :]
+        if "/" in rest:
+            skill_ids.add(rest.split("/", 1)[0])
+        elif rest.endswith(".md") and len(rest) > 3:
+            skill_ids.add(rest[:-3])
+    return skill_ids
+
+
+def _embedded_snapshot_files(
+    attempt: Mapping[str, Any],
+    issues: list[str],
+) -> tuple[dict[str, Any], dict[str, str]] | None:
+    record = _as_mapping(attempt.get("record"))
+    inputs = _as_mapping(record.get("inputs"))
+    embedded_inputs = _as_mapping(inputs.get("embedded"))
+    snapshot = embedded_inputs.get("profile_snapshot")
+    label = f"{attempt['case_id']} {attempt['version']} r{attempt['repeat']}"
+    if not isinstance(snapshot, Mapping):
+        issues.append(f"embedded profile snapshot is missing for {label}")
+        return None
+    versions = _as_mapping(inputs.get("versions"))
+    recorded = _as_mapping(versions.get("profile_snapshot"))
+    try:
+        scenario_inputs.validate_embedded_snapshot(snapshot, recorded)
+    except scenario_inputs.ScenarioError as exc:
+        issues.append(f"embedded profile snapshot is invalid for {label}: {exc}")
+        return None
+    digest = snapshot.get("digest")
+    recorded_digest = attempt.get("record_profile_snapshot_digest")
+    if not isinstance(digest, str) or digest != recorded_digest:
+        issues.append(f"embedded profile snapshot digest does not match record_profile_snapshot_digest for {label}")
+        return None
+    tree = _as_mapping(snapshot.get("files"))
+    entries: dict[str, bytes] = {}
+    for item in _as_list(tree.get("files")):
+        if not isinstance(item, Mapping):
+            continue
+        path = item.get("path")
+        content = item.get("content_b64")
+        if not isinstance(path, str) or not isinstance(content, str):
+            continue
+        try:
+            entries[path] = base64.b64decode(content.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError, binascii.Error):
+            issues.append(f"embedded profile snapshot file cannot be decoded for {label}: {path}")
+            return None
+    manifest_entry = entries.get("manifest.json")
+    if manifest_entry is None:
+        issues.append(f"embedded profile snapshot manifest is missing for {label}")
+        return None
+    try:
+        manifest_data: object = json.loads(manifest_entry.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        issues.append(f"embedded profile snapshot manifest is invalid for {label}: {exc}")
+        return None
+    if not isinstance(manifest_data, dict):
+        issues.append(f"embedded profile snapshot manifest is not an object for {label}")
+        return None
+    manifest = {str(key): value for key, value in manifest_data.items()}
+    raw_files = manifest.get("files")
+    if not isinstance(raw_files, Mapping):
+        issues.append(f"embedded profile snapshot manifest has no file list for {label}")
+        return None
+    files = {str(rel): str(sha) for rel, sha in raw_files.items()}
+    opencode_entry = entries.get("home/.config/opencode/opencode.json")
+    if opencode_entry is None:
+        issues.append(f"embedded profile snapshot has no opencode.json for {label}")
+        return None
+    try:
+        profile_data: object = json.loads(opencode_entry.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        issues.append(f"embedded profile snapshot opencode.json is invalid for {label}: {exc}")
+        return None
+    profile = _as_mapping(profile_data)
+    configured_agents = profile.get("agents")
+    configured_names = {str(name) for name in configured_agents} if isinstance(configured_agents, Mapping) else set()
+    expected_agents = sorted(configured_names | _file_agents_from_files(files))
+    if manifest.get("agents") != expected_agents:
+        issues.append(f"profile snapshot agents list does not match files for {label}")
+        return None
+    if manifest.get("skills") != sorted(_skill_ids_from_files(files)):
+        issues.append(f"profile snapshot skills list does not match files for {label}")
+        return None
+    return manifest, files
+
+
+def _version_rules_values(attempts: Sequence[Mapping[str, Any]], version: str) -> set[str]:
+    return {
+        str(attempt["record_rules_sha256"] or attempt["rules_sha256"])
+        for attempt in attempts
+        if attempt["version"] == version
+        and attempt["record"] is not None
+        and (attempt["record_rules_sha256"] or attempt["rules_sha256"])
+    }
+
+
+def _changed_targets_proof(
+    attempts: Sequence[Mapping[str, Any]],
+    targets: Sequence[tuple[str, str]],
+    issues: list[str],
+) -> list[dict[str, Any]]:
+    manifests: dict[str, dict[str, Any]] = {}
+    file_maps: dict[str, dict[str, str]] = {}
+    for version in VERSIONS:
+        version_records = [
+            attempt for attempt in attempts if attempt["version"] == version and attempt["record"] is not None
+        ]
+        if not version_records:
+            issues.append(f"cannot verify changed targets: version {version} has no records with profile snapshots")
+            continue
+        parsed_files: dict[str, str] | None = None
+        parsed_manifest: dict[str, Any] | None = None
+        for attempt in version_records:
+            parsed = _embedded_snapshot_files(attempt, issues)
+            if parsed is None:
+                continue
+            manifest, files = parsed
+            if parsed_files is None:
+                parsed_files = files
+                parsed_manifest = manifest
+            elif files != parsed_files:
+                issues.append(f"version {version} has inconsistent embedded profile snapshots")
+        if parsed_files is not None and parsed_manifest is not None:
+            file_maps[version] = parsed_files
+            manifests[version] = parsed_manifest
+    matched: dict[tuple[str, str], list[str]] = {target: [] for target in targets}
+    if VERSION_A in file_maps and VERSION_B in file_maps:
+        a_files = file_maps[VERSION_A]
+        b_files = file_maps[VERSION_B]
+        differing = sorted(rel for rel in set(a_files) | set(b_files) if a_files.get(rel) != b_files.get(rel))
+        for rel in differing:
+            covering = [target for target in targets if _target_matches_file(target, rel)]
+            if not covering:
+                if rel == "opencode.json":
+                    issues.append("profile snapshot opencode.json differs between versions outside changed targets")
+                else:
+                    issues.append(f"profile snapshot file differs between versions outside changed targets: {rel}")
+                continue
+            for target in covering:
+                matched[target].append(rel)
+        for field in ("schema_version", "opencode_version", "profile_sha256", "differences", "excluded"):
+            if manifests[VERSION_A].get(field) != manifests[VERSION_B].get(field):
+                issues.append(f"profile snapshot {field} differs between versions")
+        for target in targets:
+            if not matched[target]:
+                issues.append(
+                    f"declared changed target {_target_label(target)} has no file differences between profile snapshots"
+                )
+    if not any(target[0] == CHANGED_TARGET_RULES for target in targets):
+        a_rules = _version_rules_values(attempts, VERSION_A)
+        b_rules = _version_rules_values(attempts, VERSION_B)
+        if len(a_rules) == 1 and len(b_rules) == 1 and a_rules != b_rules:
+            issues.append("rules sha256 differs between versions outside changed targets")
+    return [
+        {
+            "target": _target_label(target),
+            "allowed": bool(matched[target]),
+            "files": sorted(matched[target]),
+        }
+        for target in targets
+    ]
+
+
+def _comparability(
+    attempts: Sequence[Mapping[str, Any]],
+    mode: str,
+    changed_targets: Sequence[tuple[str, str]] = (),
+) -> dict[str, Any]:
     if mode != MODE_COMPARISON:
         return {"comparable": None, "issues": []}
     issues: list[str] = []
@@ -427,6 +662,8 @@ def _comparability(attempts: Sequence[Mapping[str, Any]], mode: str) -> dict[str
             a_value = next(iter(values_by_version[VERSION_A]))
             b_value = next(iter(values_by_version[VERSION_B]))
             if a_value != b_value:
+                if key == "record_profile_snapshot_digest" and changed_targets:
+                    continue
                 issues.append(f"{label} differs between versions: A={a_value!r} B={b_value!r}")
     cases = sorted({str(attempt["case_id"]) for attempt in attempts})
     for case_id in cases:
@@ -472,7 +709,11 @@ def _comparability(attempts: Sequence[Mapping[str, Any]], mode: str) -> dict[str
                 f"agent differs for case {case_id}: "
                 f"A={sorted(agents.get(VERSION_A, set()))} B={sorted(agents.get(VERSION_B, set()))}"
             )
-    return {"comparable": not issues, "issues": issues}
+    result: dict[str, Any] = {"comparable": not issues, "issues": issues}
+    if changed_targets:
+        result["changed_targets"] = _changed_targets_proof(attempts, changed_targets, issues)
+        result["comparable"] = not issues
+    return result
 
 
 def _usage_summary(attempts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -636,6 +877,7 @@ def _build_report(
     blind_results: Sequence[Mapping[str, Any]],
     rule_map_data: rule_map.RuleMap,
     outcomes: rule_map.ConfirmedOutcomes | None,
+    changed_targets: Sequence[tuple[str, str]] = (),
 ) -> dict[str, Any]:
     if batch_report.get("schema_version") != 1:
         raise ReportError("batch report schema_version is missing or unsupported")
@@ -650,7 +892,7 @@ def _build_report(
     ]
     versions_present = {attempt["version"] for attempt in attempts}
     mode = MODE_COMPARISON if VERSION_B in versions_present else MODE_BASELINE
-    comparability = _comparability(attempts, mode)
+    comparability = _comparability(attempts, mode, changed_targets)
     all_checks = [check for attempt in attempts for check in attempt["checks"]]
 
     def checks_for(version: str, predicate: Any) -> list[dict[str, Any]]:
@@ -1118,22 +1360,30 @@ def build_report(
     blind_results: Sequence[Mapping[str, Any]] = (),
     rule_map_data: rule_map.RuleMap | None = None,
     outcomes: rule_map.ConfirmedOutcomes | None = None,
+    changed_targets: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build a comparison report from saved results without running anything.
 
     ``verdict`` is ``baseline_only`` for an A-only batch, ``incomparable`` when
     A and B settings, scenarios or repeats differ, ``incomplete`` when data
     gaps remain, and only then ``no_regression`` or ``regression``.
+
+    ``changed_targets`` lists declared snapshot targets (``rules``,
+    ``skill:<name>``, ``agent:<name>``). A profile snapshot digest difference
+    between A and B is accepted only when the embedded manifests prove that
+    every differing file belongs to those targets and nothing else changed.
     """
     data = rule_map_data if rule_map_data is not None else rule_map.load_rule_map()
     if not isinstance(batch_report, Mapping):
         raise ReportError("batch report must be a JSON object")
+    parsed_targets = _parse_changed_targets(changed_targets)
     return _build_report(
         batch_report,
         base_dir=base_dir,
         blind_results=list(blind_results),
         rule_map_data=data,
         outcomes=outcomes,
+        changed_targets=parsed_targets,
     )
 
 
@@ -1146,6 +1396,13 @@ def _parser() -> argparse.ArgumentParser:
     build = subcommands.add_parser("build", help="build a report from a saved batch report")
     build.add_argument("--batch-report", required=True, type=Path, help="saved batch report JSON")
     build.add_argument("--blind", action="append", default=[], type=Path, help="saved blind review JSON; repeatable")
+    build.add_argument(
+        "--changed-target",
+        action="append",
+        default=[],
+        dest="changed_targets",
+        help="declared changed snapshot target: rules, skill:<name> or agent:<name>; repeatable",
+    )
     build.add_argument("--outcomes", type=Path, default=None, help="confirmed rule map outcomes JSON")
     build.add_argument("--data", type=Path, default=None, help="rule map data directory")
     build.add_argument("--out", type=Path, default=None, help="write the report JSON to this path")
@@ -1166,6 +1423,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             blind_results=blind_results,
             rule_map_data=rule_map_data,
             outcomes=outcomes,
+            changed_targets=args.changed_targets,
         )
         payload = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
         if args.out is not None:
