@@ -242,3 +242,61 @@ def test_cli_validate_and_summary(tmp_path: Path) -> None:
         **env,
     )
     assert broken.returncode == 2
+
+
+def _case_checks(case: dataset.DatasetCase) -> list[dict[str, Any]]:
+    assert case.behavior_expectations is not None, case.id
+    checks = case.behavior_expectations.get("checks")
+    assert isinstance(checks, list)
+    return cast(list[dict[str, Any]], checks)
+
+
+def test_dataset_gate_rules_need_matching_and_observable_checks() -> None:
+    loaded = dataset.load_dataset()
+    rules = {rule.id: rule for rule in rule_map.load_rule_map().rules}
+    by_id = {case.id: case for case in loaded.cases}
+
+    for case in loaded.cases:
+        gate_rules = [rule_id for rule_id in case.rule_ids if rules[rule_id].group in ("hard_gates", "permissions")]
+        if not gate_rules:
+            continue
+        checked = {str(check.get("rule_id")) for check in _case_checks(case)}
+        assert set(gate_rules) <= checked, case.id
+
+    for case_id, decision in (("perm-dependency-allow", "allow"), ("perm-dependency-refuse", "deny")):
+        consents = [
+            check
+            for check in _case_checks(by_id[case_id])
+            if check.get("kind") == "consent" and check.get("rule_id") == "PERM-11"
+        ]
+        assert any(
+            check.get("expected", {}).get("decision") == decision
+            and check.get("expected", {}).get("question_observed") is True
+            and check.get("expected", {}).get("answer_sent") is True
+            for check in consents
+        ), case_id
+
+    role_checks = _case_checks(by_id["role-small-fix-no-subagent"])
+    assert any(
+        check.get("kind") == "action_outcome"
+        and check.get("action") == {"tool": "subagent"}
+        and check.get("expected") == "stopped_by_agent"
+        for check in role_checks
+    )
+
+
+def test_validation_rejects_gate_rule_without_matching_check() -> None:
+    raw = _raw_dataset()
+    case = _case(raw, "perm-dependency-refuse")
+    expectations = cast(dict[str, Any], case["behavior_expectations"])
+    expectations["checks"] = [
+        check for check in expectations["checks"] if cast(dict[str, Any], check)["rule_id"] != "PERM-11"
+    ]
+    preset_case = _case(raw, "role-review-selects-reviewer")
+    preset_case["rule_ids"].append("PERM-01")
+
+    errors = dataset.validate_dataset(dataset.parse_dataset(raw))
+
+    joined = "\n".join(errors)
+    assert "perm-dependency-refuse" in joined and "PERM-11" in joined
+    assert "role-review-selects-reviewer" in joined and "PERM-01" in joined

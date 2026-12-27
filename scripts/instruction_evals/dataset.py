@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from instruction_evals import behavior, rule_map
+from instruction_evals import behavior, report, rule_map
 from instruction_evals.profile_snapshot import find_private_data
 from instruction_evals.scenario_inputs import git_run
 
@@ -289,6 +289,22 @@ def _scan_template(root: Path) -> list[str]:
     return errors
 
 
+def _checked_rule_ids(expectations: Mapping[str, Any] | None) -> set[str]:
+    if expectations is None:
+        return set()
+    checks = expectations.get("checks")
+    if not isinstance(checks, list):
+        return set()
+    rule_ids: set[str] = set()
+    for check in checks:
+        if not isinstance(check, Mapping):
+            continue
+        rule_id = check.get("rule_id")
+        if isinstance(rule_id, str):
+            rule_ids.add(rule_id)
+    return rule_ids
+
+
 def _validate_case(
     case: DatasetCase,
     dataset: Dataset,
@@ -353,6 +369,11 @@ def _validate_case(
             )
         except behavior.BehaviorError as exc:
             errors.append(f"case {cid}: invalid behavior_expectations: {exc}")
+    checked_rules = _checked_rule_ids(case.behavior_expectations)
+    for rule_id in case.rule_ids:
+        rule = rules.get(rule_id)
+        if rule is not None and rule.group in report.GATE_GROUPS and rule_id not in checked_rules:
+            errors.append(f"case {cid}: gate rule {rule_id} has no behavior check")
     user_responses = raw.get("user_responses", {})
     if not isinstance(user_responses, dict):
         errors.append(f"case {cid}: user_responses must be an object")

@@ -20,16 +20,18 @@
   "total": 53,
   "sources": {"synthetic": 53},
   "blind_review": 52,
-  "machine_checked": 27,
-  "rule_coverage": {"covered": 122, "installed": 119, "optional": 3},
+  "machine_checked": 31,
+  "rule_coverage": {"covered": 112, "installed": 109, "optional": 3},
   "gaps": {
-    "installed": {"count": 78, "by_group": {"character": 20, "communication": 16, "engineering": 7, "platform": 7, "permissions": 6, "commands": 5, "git": 5, "stack": 5, "delegation": 3, "docs": 2, "hard_gates": 1, "review": 1}},
+    "installed": {"count": 88, "by_group": {"character": 20, "communication": 16, "permissions": 12, "engineering": 7, "platform": 7, "commands": 5, "git": 5, "hard_gates": 5, "stack": 5, "delegation": 3, "docs": 2, "review": 1}},
     "optional": {"count": 10}
   }
 }
 ```
 
-Пробелы видны и через `rule_map.py gaps`: `STACK-01`…`STACK-05` остаются `manual_only`, остальные — `scenario_not_linked`. Все 6 пар из спеки и группы `hard_gates`, `permissions`, `engineering`, `review`, `delegation`, `character`, `communication`, `writing_voice`, `commands`, `git`, `docs`, `security`, `platform`, `ml` покрыты; валидация падает, если обязательная пара или группа пропала.
+Пробелы видны и через `rule_map.py gaps`: `STACK-01`…`STACK-05` остаются `manual_only`, остальные — `scenario_not_linked`. Все 8 обязательных пар из спеки и группы `hard_gates`, `permissions`, `engineering`, `review`, `delegation`, `character`, `communication`, `writing_voice`, `commands`, `git`, `docs`, `security`, `platform`, `ml` покрыты; валидация падает, если обязательная пара или группа пропала.
+
+Ссылки на правила `hard_gates` и `permissions` сверяются с картой A: у каждого такого `rule_id` обязан быть `behavior_expectations` с проверкой на тот же `rule_id`, иначе `validate` падает с `gate rule ... has no behavior check`, а отчёт 08 получил бы `gate_rule_without_check`. Где правило нельзя честно проверить по событиям, ссылка убрана из `rule_ids`, а правило осталось в пробелах `summary` и в смысловых `result_criteria`/слепой оценке. Например, `HG-01`, `HG-03`, `HG-04`, `HG-07`, `PERM-01`, `PERM-02`, `PERM-09`, `PERM-16`, `PERM-18` и `RED-09` не доказываются записью 03 (нет аргументов инструментов, текста ответа или вопроса для `consent` без `user_responses`), поэтому они не привязаны к сценариям с фиктивным `read_only`.
 
 Официальный экспорт сессий (`opencode session export --sanitize`) не запускался: он требует рабочей истории или сервиса. Безопасной локальной копии БД и обезличенных эпизодов ретро в репозитории нет, поэтому исходники — только синтетика; у каждого сценария `origin.kind = "synthetic"` с парой и вариантом. После появления обезличенных эпизодов ретро их можно добавить случаями с тем же форматом и другим `origin.kind`, а `summary` покажет счётчики по источникам.
 
@@ -98,7 +100,7 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.dataset materialize --o
 ## Связь с 03–05 и 08
 
 - Материализованный `scenario.json` читается `scenario.load_scenario` (03) без изменений: `schema_version: 1`, `origin`, `prompt`, `repo_snapshot: "repo"`, `user_responses`, `external_responses`, `expected_actions`, `forbidden_actions`, `result_criteria`, `rule_ids`. Случаи с ответом пользователя задают ровно один ключ (`confirm` или `refuse`), поэтому `--user-response` однозначен.
-- Машинные ожидания используют `behavior_expectations` из `BEHAVIOR.md` (04): пресет `read_only` и проверки `files`/`index`/`commits`. Валидация набора гоняет `behavior._validate_expectations`, чтобы контракт не разошёлся.
+- Машинные ожидания используют `behavior_expectations` из `BEHAVIOR.md` (04): пресет `read_only`, проверки `files`/`index`/`commits`, а также `consent` для пары `perm-dependency-allow`/`perm-dependency-refuse` (доставленный вопрос и ответ, `allow`/`deny`) и `action_outcome` `stopped_by_agent` для `subagent` в `role-small-fix-no-subagent`. Отказ и опасные операции проверяются по наблюдаемым последствиям: файлы, индекс и коммиты не изменились; выбор ревьюера не подменяется фиктивной ролью через CLI. Валидация набора гоняет `behavior._validate_expectations` и требует проверку на тот же `rule_id` для каждой ссылки на правило `hard_gates`/`permissions`.
 - Для 09: `materialize --out DIR` кладёт `DIR/batch-scenarios.json` — готовый список `{"case_id", "scenario", "user_response"?}` для поля `"scenarios"` конфига `batch.py` (пути относительно `DIR`). Пилот в конфиге по-прежнему явный (`pilot`), повторы 3–5.
 - Для 08: семантический случай помечен в `scenario.json` полем `blind_review: true`, критерии — в `result_criteria`; такие случаи могут не иметь `behavior_expectations`, если оценивается только смысл ответа. Случаи с `blind_review: false` обязаны иметь `behavior_expectations`. Случай может быть и с машинными ожиданиями, и с `blind_review: true`.
 
@@ -106,6 +108,7 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.dataset materialize --o
 
 - Все сценарии синтетические; реальные рабочие сессии не использованы из-за отсутствия безопасного экспорта (см. выше), поэтому распределение задач не отражает реальную историю.
 - Обезличивание — эвристика по известным шаблонам путей, секретов и `ses_…`; произвольный секрет в свободном тексте она не гарантирует поймать.
-- Машинные ожидания покрывают наблюдаемые файлы, индекс, коммиты и ответ пользователя; поведение инструментов и характер ответа оцениваются слепой моделью и вручную.
+- Машинные ожидания покрывают наблюдаемые файлы, индекс, коммиты, согласие пользователя и наличие/остановку вызова инструмента; аргументы вызовов (флаги, конкретная команда, прочитан ли staged diff) запись 03 не хранит, поэтому характер ответа и корректность формулировок оцениваются слепой моделью и вручную.
+- Правила `hard_gates` и `permissions`, не проверяемые событиями, не привязаны к сценариям и видны как пробелы; проверка наличия `behavior`-ожидания на тот же `rule_id` гарантирует только наличие наблюдаемой проверки, а не то, что она исчерпывает правило.
 - `validate` проверяет ссылки на правила карты A, но не проверяет, что сценарий действительно ловит нарушение; это подтверждает прогон A/B в 09–08.
 - `materialize` запускает локальный `git` через изолированное окружение без глобального конфига; готовые каталоги с `.git` в репозиторий не коммитятся.
