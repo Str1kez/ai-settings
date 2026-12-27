@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "targets": {
+    "skill:changelog-entry": [
+      "docs-changelog-adr",
+      "history-docs-objection-and-stop"
+    ],
+    "skill:en-commit-message": [
+      "git-branch-naming-and-commit",
+      "review-fix-commit-after-review",
+      "perm-commit-required",
+      "hg-staged-diff-before-commit"
+    ],
+    "skill:en-pr-description": [],
+    "skill:feature-architecture": [],
+    "skill:host-ops": [],
+    "skill:land-branch": [],
+    "skill:product-spec-pipeline": [],
+    "skill:python-standards": [
+      "commands-pytest-single-test",
+      "commands-uv-dependency-group",
+      "review-test-budget-no-per-method",
+      "review-real-resources-not-full-mock",
+      "self-check-high-risk",
+      "eng-specific-exception-streaming"
+    ],
+    "skill:ru-pr-description": [],
+    "skill:spec": [],
+    "skill:writing-voice": [
+      "communication-no-emoji-generated-files",
+      "docs-setup-guide-russian",
+      "docs-new-script-readme",
+      "history-docs-objection-and-stop"
+    ],
+    "agent:code-reviewer": [
+      "role-review-selects-reviewer",
+      "review-independent-no-index-change",
+      "review-fix-then-stage-after-review",
+      "review-fix-commit-after-review",
+      "history-refactor-delegation-objection"
+    ],
+    "agent:coder": [
+      "history-bugfix-subagents-and-stop",
+      "history-feature-wrong-result-rollback"
+    ],
+    "agent:operator": []
+  }
+}
