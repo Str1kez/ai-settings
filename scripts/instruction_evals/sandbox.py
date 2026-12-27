@@ -928,7 +928,19 @@ def _example_task_result(prompt: str, result: ContainerResult | None) -> dict[st
     }
 
 
-def _container_secret_env(
+def native_secret_env_renames(provider: str, secret_env: Mapping[str, str]) -> dict[str, str]:
+    """Map the provider key to the native env name OpenCode expects inside the container.
+
+    OpenCode 2.6.7 does not enable the built-in ``opencode`` provider models through
+    ``providers.opencode.env``; only ``OPENCODE_API_KEY`` works for it. Other providers
+    keep the explicit env mapping.
+    """
+    if provider == "opencode" and "OPENCODE_PROVIDER_KEY" in secret_env:
+        return {"OPENCODE_PROVIDER_KEY": "OPENCODE_API_KEY"}
+    return {}
+
+
+def container_secret_env(
     secret_env: Mapping[str, str],
     secret_env_renames: Mapping[str, str] | None,
 ) -> dict[str, str]:
@@ -1035,14 +1047,14 @@ class Attempt:
         disallowed = sorted(set(secret_env) - ALLOWED_SECRET_ENV)
         if disallowed:
             raise SandboxError(f"extra env is not allowed in the sandbox: {', '.join(disallowed)}")
-        container_secret_env = _container_secret_env(secret_env, secret_env_renames)
+        resolved_secret_env = container_secret_env(secret_env, secret_env_renames)
         return RunSpec(
             image_ref=self.image.ref,
             mounts=((self.repo_dir, CONTAINER_REPO), (self.home_dir, CONTAINER_HOME)),
             workdir=CONTAINER_REPO,
             command=tuple(command),
             env=dict(BASE_ENV),
-            secret_env=container_secret_env,
+            secret_env=resolved_secret_env,
             timeout=timeout,
             name=name,
         )

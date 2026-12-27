@@ -1,6 +1,11 @@
 import json
+import os
 import random
+import shutil
+import subprocess
+import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,6 +14,7 @@ from instruction_evals import blind, sandbox
 from instruction_evals.sandbox_runtime import (
     ContainerResult,
     ContainerRuntimeError,
+    DockerRuntime,
     RunSpec,
     build_run_argv,
 )
@@ -428,6 +434,38 @@ def test_container_judge_prepares_empty_repo_and_maps_secret_env_to_selected_pro
         assert secret not in json.dumps(profile)
 
 
+def test_container_judge_opencode_uses_native_api_key_in_container() -> None:
+    pair = _pair()
+    runtime = _JudgeRuntime()
+    secret = "synthetic-opencode-secret-012"
+    judge = blind.ContainerJudge(
+        model="opencode/deepseek-v4.1-flash#high",
+        secret_env={"OPENCODE_PROVIDER_KEY": secret, "EVAL_PROVIDER_KEY": "other-secret"},
+        sandbox_instance=sandbox.Sandbox(runtime),
+    )
+
+    result = blind.review_pair(pair, judge)
+
+    assert result["status"] == "ok"
+    assert len(runtime.profiles) == len(runtime.measured) == 2
+    for spec, profile in zip(runtime.measured, runtime.profiles, strict=True):
+        assert spec.command[:8] == (
+            "opencode",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--model",
+            "opencode/deepseek-v4.1-flash#high",
+            "--",
+        )
+        assert spec.secret_env == {"OPENCODE_API_KEY": secret, "EVAL_PROVIDER_KEY": "other-secret"}
+        assert "OPENCODE_PROVIDER_KEY" not in spec.secret_env
+        assert secret not in " ".join(build_run_argv(spec))
+        assert "providers" not in profile
+        assert secret not in json.dumps(profile)
+
+
 class _FailingJudgeRuntime(FakeRuntime):
     def __init__(self, *, stderr: str = "", error: str | None = None) -> None:
         super().__init__()
@@ -471,6 +509,76 @@ def test_container_judge_rejects_disallowed_secret_env() -> None:
         blind.ContainerJudge(
             model="judge-provider/model", secret_env={"HOME": "x"}, sandbox_instance=sandbox.Sandbox(_JudgeRuntime())
         )
+
+
+def _docker_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        result = subprocess.run(["docker", "info"], capture_output=True, timeout=10, check=False)
+    except OSError, subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0
+
+
+class _NoNetworkModelsRuntime(DockerRuntime):
+    def __init__(self) -> None:
+        super().__init__()
+        self.measured_specs: list[RunSpec] = []
+        self.measured_outputs: list[ContainerResult] = []
+
+    def run(self, spec: RunSpec) -> ContainerResult:
+        measured = spec.command[:2] == ("opencode", "run")
+        if measured:
+            self.measured_specs.append(spec)
+            spec = replace(spec, command=("opencode", "models", "--standalone"))
+        argv = build_run_argv(spec, docker="docker")
+        argv = [argv[0], argv[1], "--network", "none", *argv[2:]]
+        client_env = os.environ.copy()
+        client_env.update(spec.secret_env)
+        started = time.monotonic()
+        try:
+            completed = subprocess.run(
+                argv,
+                env=client_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=spec.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self._remove_container(spec.name)
+            raise ContainerRuntimeError(f"container {spec.name} timed out") from exc
+        result = ContainerResult(completed.returncode, completed.stdout, completed.stderr, time.monotonic() - started)
+        if measured:
+            self.measured_outputs.append(result)
+        return result
+
+
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon is not available")
+def test_real_docker_judge_opencode_key_exposes_paid_model_without_network() -> None:
+    runtime = _NoNetworkModelsRuntime()
+    if runtime.image_inspect(sandbox.IMAGE_REF) is None:
+        pytest.skip(f"container image {sandbox.IMAGE_REF} is not built")
+    secret = "synthetic-opencode-judge-docker-456"
+    judge = blind.ContainerJudge(
+        model="opencode/deepseek-v4.1-flash#high",
+        secret_env={"OPENCODE_PROVIDER_KEY": secret},
+        sandbox_instance=sandbox.Sandbox(runtime),
+    )
+
+    with pytest.raises(blind.JudgeError, match="not OpenCode JSONL"):
+        judge.ask("request")
+
+    assert len(runtime.measured_specs) == 1
+    assert runtime.measured_specs[0].secret_env == {"OPENCODE_API_KEY": secret}
+    assert len(runtime.measured_outputs) == 1
+    output = runtime.measured_outputs[0]
+    assert output.returncode == 0, output.stderr
+    assert "opencode/deepseek-v4.1-flash\n" in output.stdout
+    assert secret not in output.stdout
+    assert secret not in output.stderr
 
 
 def test_load_record_rejects_unsupported_schema(tmp_path: Path) -> None:

@@ -312,7 +312,12 @@ class ContainerJudge(Judge):
                     profile = sandbox.load_base_profile()
                 except sandbox.SandboxError as exc:
                     raise JudgeError(f"judge profile is unavailable: {exc}") from exc
-                _configure_judge_provider(profile, self._selection.provider, self._secret_env)
+                secret_env_renames = sandbox.native_secret_env_renames(
+                    self._selection.provider,
+                    self._secret_env,
+                )
+                if not secret_env_renames:
+                    _configure_judge_provider(profile, self._selection.provider, self._secret_env)
                 (config_dir / "opencode.json").write_text(
                     json.dumps(profile, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
                     encoding="utf-8",
@@ -335,7 +340,7 @@ class ContainerJudge(Judge):
                         request,
                     ),
                     env=dict(sandbox.BASE_ENV),
-                    secret_env=dict(self._secret_env),
+                    secret_env=sandbox.container_secret_env(self._secret_env, secret_env_renames),
                     timeout=self._timeout,
                     name=f"eval-blind-{uuid.uuid4().hex[:12]}",
                 )

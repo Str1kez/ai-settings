@@ -925,9 +925,9 @@ def _container_secret_env_renames(
     selection: ModelSelection,
     extra_env: Mapping[str, str],
 ) -> dict[str, str]:
-    if kind == "measurement" and selection.provider == "opencode" and "OPENCODE_PROVIDER_KEY" in extra_env:
-        return {"OPENCODE_PROVIDER_KEY": "OPENCODE_API_KEY"}
-    return {}
+    if kind != "measurement":
+        return {}
+    return sandbox.native_secret_env_renames(selection.provider, extra_env)
 
 
 def _run_embedded_scenario(
