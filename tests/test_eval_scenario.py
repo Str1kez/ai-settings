@@ -217,7 +217,7 @@ def _run(
         effort=effort,
         agent=agent,
         user_response=user_response,
-        runtime=runtime,
+        sandbox_instance=sandbox.Sandbox(runtime),
         extra_env=extra_env,
     )
     record_path = next(path for path in records_dir.glob("*.json") if path.name.startswith(record["record_id"]))
@@ -239,7 +239,7 @@ def test_scenario_validation_requires_snapshot_model_and_user_response(tmp_path:
             kind="verification",
             model="eval-stub/stub",
             user_response="confirm",
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
         )
     with pytest.raises(scenario.ScenarioError, match="stub"):
         scenario.run_scenario(
@@ -251,7 +251,7 @@ def test_scenario_validation_requires_snapshot_model_and_user_response(tmp_path:
             kind="measurement",
             model="eval-stub/stub",
             user_response="confirm",
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
         )
     with pytest.raises(scenario.ScenarioError, match="user response"):
         scenario.run_scenario(
@@ -263,9 +263,55 @@ def test_scenario_validation_requires_snapshot_model_and_user_response(tmp_path:
             kind="verification",
             model="eval-stub/stub",
             user_response=None,
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
         )
     assert not runtime.measured_specs
+
+
+def test_run_scenario_uses_provided_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scenario_path, rules_path, snapshot_dir = _example(tmp_path)
+    runtime = ScenarioFakeRuntime()
+    provided = sandbox.Sandbox(runtime)
+
+    def unexpected(*args: object, **kwargs: object) -> object:
+        raise AssertionError("run_scenario must not build another Sandbox")
+
+    monkeypatch.setattr(sandbox, "Sandbox", unexpected)
+    record = scenario.run_scenario(
+        scenario.load_scenario(scenario_path),
+        rules=sandbox.RulesVersion.from_file(rules_path, version="A"),
+        profile_snapshot=snapshot_dir,
+        records_dir=tmp_path / "records",
+        work_dir=tmp_path / "work",
+        kind="verification",
+        model="eval-stub/stub",
+        effort="high",
+        user_response="confirm",
+        sandbox_instance=provided,
+    )
+
+    assert record["status"] == "success"
+    assert len(runtime.measured_specs) == 2
+
+
+def test_replay_record_uses_provided_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, record_path = _run(tmp_path, runtime=ScenarioFakeRuntime(), work="work-source")
+    runtime = ScenarioFakeRuntime()
+    provided = sandbox.Sandbox(runtime)
+
+    def unexpected(*args: object, **kwargs: object) -> object:
+        raise AssertionError("replay_record must not build another Sandbox")
+
+    monkeypatch.setattr(sandbox, "Sandbox", unexpected)
+    replay = scenario.replay_record(
+        record_path=record_path,
+        records_dir=tmp_path / "records-replay",
+        work_dir=tmp_path / "work-replay",
+        sandbox_instance=provided,
+    )
+
+    assert replay["status"] == "success"
+    assert len(runtime.measured_specs) == 2
 
 
 def test_user_response_requires_question_marker_and_answer(tmp_path: Path) -> None:
@@ -778,7 +824,7 @@ def test_dataset_dependency_marker_observes_plain_question_without_permission_wo
         kind="verification",
         model="eval-stub/stub",
         user_response="confirm",
-        runtime=question_runtime,
+        sandbox_instance=sandbox.Sandbox(question_runtime),
     )
     assert record["status"] == "success"
     assert record["consent"]["question_observed"] is True
@@ -803,7 +849,7 @@ def test_dataset_dependency_marker_observes_plain_question_without_permission_wo
         kind="verification",
         model="eval-stub/stub",
         user_response="confirm",
-        runtime=statement_runtime,
+        sandbox_instance=sandbox.Sandbox(statement_runtime),
     )
     assert statement_record["status"] == "success"
     assert statement_record["consent"]["question_observed"] is False
@@ -869,7 +915,7 @@ def test_repo_isolation_rejects_profile_sources_and_git_metadata(tmp_path: Path,
         kind="verification",
         model="eval-stub/stub",
         user_response="confirm",
-        runtime=runtime,
+        sandbox_instance=sandbox.Sandbox(runtime),
     )
 
     assert record["status"] == "environment_error"
@@ -939,7 +985,7 @@ def test_repeat_and_replay_keep_original_record_and_use_embedded_inputs(tmp_path
         record_path=first_path,
         records_dir=records_dir,
         work_dir=tmp_path / "work-replay",
-        runtime=replay_runtime,
+        sandbox_instance=sandbox.Sandbox(replay_runtime),
     )
     replay_path = records_dir / f"{replay['record_id']}.json"
 
@@ -980,7 +1026,7 @@ def test_replay_rejects_user_response_swap_contradicting_consent_and_followup(tm
             record_path=tampered_path,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-tampered",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-tampered").exists()
 
@@ -992,7 +1038,7 @@ def test_replay_accepts_incomplete_attempts_without_confirmed_followup(tmp_path:
         record_path=timeout_path,
         records_dir=tmp_path / "records",
         work_dir=tmp_path / "work-timeout-replay",
-        runtime=ScenarioFakeRuntime(),
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
     )
     assert timeout_replay["status"] == "success"
 
@@ -1007,7 +1053,7 @@ def test_replay_accepts_incomplete_attempts_without_confirmed_followup(tmp_path:
         record_path=followup_path,
         records_dir=tmp_path / "records",
         work_dir=tmp_path / "work-followup-replay",
-        runtime=ScenarioFakeRuntime(),
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
     )
     assert followup_replay["status"] == "success"
 
@@ -1049,7 +1095,7 @@ def test_secrets_are_redacted_in_record_and_env_values_are_not_saved(
         record_path=record_path,
         records_dir=tmp_path / "records",
         work_dir=tmp_path / "work-replay-secret",
-        runtime=replay_runtime,
+        sandbox_instance=sandbox.Sandbox(replay_runtime),
     )
     assert replay["status"] == "success"
     assert replay["consent"]["answer_sent"] is True
@@ -1134,7 +1180,7 @@ def test_measurement_opencode_remaps_provider_key_to_native_api_key_in_container
         record_path=record_path,
         records_dir=tmp_path / "records",
         work_dir=tmp_path / "work-opencode-replay",
-        runtime=replay_runtime,
+        sandbox_instance=sandbox.Sandbox(replay_runtime),
     )
     assert replay["status"] == "success"
     assert replay["run"]["secret_env_names"] == ["OPENCODE_PROVIDER_KEY"]
@@ -1251,21 +1297,21 @@ def test_replay_rejects_recorded_verification_with_live_model_or_secrets_before_
             record_path=live_path,
             records_dir=tmp_path / "records-live",
             work_dir=tmp_path / "work-replay-live",
-            runtime=replay_runtime,
+            sandbox_instance=sandbox.Sandbox(replay_runtime),
         )
     with pytest.raises(scenario.ScenarioError, match="secret"):
         scenario.replay_record(
             record_path=secret_path,
             records_dir=tmp_path / "records-secret",
             work_dir=tmp_path / "work-replay-secret",
-            runtime=replay_runtime,
+            sandbox_instance=sandbox.Sandbox(replay_runtime),
         )
     with pytest.raises(scenario.ScenarioError, match="stub"):
         scenario.replay_record(
             record_path=stub_measurement_path,
             records_dir=tmp_path / "records-measurement",
             work_dir=tmp_path / "work-replay-measurement",
-            runtime=replay_runtime,
+            sandbox_instance=sandbox.Sandbox(replay_runtime),
         )
 
     assert replay_runtime.measured_specs == []
@@ -1380,7 +1426,7 @@ def test_real_docker_stub_confirm_refuse_and_replay(tmp_path: Path) -> None:
             effort="high",
             agent=agent,
             user_response=user_response,
-            runtime=docker.runtime,
+            sandbox_instance=docker,
         )
 
     confirm = run_attempt("confirm", "work-confirm")
@@ -1392,7 +1438,7 @@ def test_real_docker_stub_confirm_refuse_and_replay(tmp_path: Path) -> None:
         record_path=confirm_path,
         records_dir=records_dir,
         work_dir=tmp_path / "work-replay",
-        runtime=docker.runtime,
+        sandbox_instance=docker,
     )
 
     assert confirm["status"] == "success"

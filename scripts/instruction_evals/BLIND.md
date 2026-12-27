@@ -43,7 +43,7 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.blind review \
 ## Python API для 08
 
 ```python
-from instruction_evals import blind
+from instruction_evals import blind, sandbox
 from instruction_evals.sandbox_runtime import DockerRuntime
 
 record_a = blind.load_record(Path("records/a.json"))
@@ -53,7 +53,7 @@ judge = blind.ContainerJudge(
     model="provider/judge-model",
     effort="high",
     secret_env={"OPENCODE_PROVIDER_KEY": key},
-    runtime=DockerRuntime(),
+    sandbox_instance=sandbox.Sandbox(DockerRuntime()),
 )
 result = blind.review_pair(pair, judge)
 ```

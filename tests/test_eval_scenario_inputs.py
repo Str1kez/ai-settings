@@ -74,7 +74,7 @@ def _run_paths(
         model="eval-stub/stub",
         effort="high",
         user_response="confirm",
-        runtime=runtime,
+        sandbox_instance=sandbox.Sandbox(runtime),
         extra_env=extra_env,
     )
     record_path = next(path for path in records_dir.glob("*.json") if path.name.startswith(record["record_id"]))
@@ -133,7 +133,7 @@ def test_repo_snapshot_overlap_with_records_work_and_rules_is_rejected(tmp_path:
             kind="verification",
             model="eval-stub/stub",
             user_response="confirm",
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
         )
     assert not (repo / "records").exists()
 
@@ -147,7 +147,7 @@ def test_repo_snapshot_overlap_with_records_work_and_rules_is_rejected(tmp_path:
             kind="verification",
             model="eval-stub/stub",
             user_response="confirm",
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
         )
     assert not (repo / "work").exists()
 
@@ -162,7 +162,7 @@ def test_repo_snapshot_overlap_with_records_work_and_rules_is_rejected(tmp_path:
             kind="verification",
             model="eval-stub/stub",
             user_response="confirm",
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
         )
     assert not runtime.measured_specs
 
@@ -183,7 +183,7 @@ def test_repo_secret_files_and_private_content_are_rejected_before_embedding(tmp
         kind="measurement",
         model="openai/gpt-5",
         user_response="confirm",
-        runtime=runtime,
+        sandbox_instance=sandbox.Sandbox(runtime),
         extra_env={"EVAL_PROVIDER_KEY": secret},
     )
     record_path = tmp_path / "records" / f"{record['record_id']}.json"
@@ -206,7 +206,7 @@ def test_repo_secret_files_and_private_content_are_rejected_before_embedding(tmp
         kind="measurement",
         model="openai/gpt-5",
         user_response="confirm",
-        runtime=runtime,
+        sandbox_instance=sandbox.Sandbox(runtime),
         extra_env={"EVAL_PROVIDER_KEY": secret},
     )
     record_path = tmp_path / "records" / f"{record['record_id']}.json"
@@ -228,7 +228,7 @@ def test_repo_secret_files_and_private_content_are_rejected_before_embedding(tmp
             kind="measurement",
             model="openai/gpt-5",
             user_response="confirm",
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
             extra_env={"EVAL_PROVIDER_KEY": secret},
         )
     assert secret not in str(excinfo.value)
@@ -288,7 +288,7 @@ def test_embedded_repo_omits_arbitrary_git_and_snapshot_extras(tmp_path: Path) -
         record_path=record_path,
         records_dir=tmp_path / "records",
         work_dir=tmp_path / "work-replay",
-        runtime=ScenarioFakeRuntime(),
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
     )
     assert replay["status"] == "success"
     assert replay["inputs"]["embedded"]["repo"] == embedded_repo
@@ -322,7 +322,7 @@ def test_repo_with_empty_file_replays(tmp_path: Path) -> None:
         record_path=record_path,
         records_dir=tmp_path / "records",
         work_dir=tmp_path / "work-replay",
-        runtime=ScenarioFakeRuntime(),
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
     )
     assert replay["status"] == "success"
     assert (tmp_path / "work-replay/inputs/repo/empty.txt").read_bytes() == b""
@@ -339,7 +339,7 @@ def test_replay_rejects_scenario_hash_mismatch_before_extraction(tmp_path: Path)
             record_path=record_path,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-tampered",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-tampered").exists()
 
@@ -357,7 +357,7 @@ def test_replay_rejects_tampered_prompt_and_decision_binding_even_with_new_hash(
             record_path=prompt_copy,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-prompt-tampered",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-prompt-tampered").exists()
 
@@ -372,7 +372,7 @@ def test_replay_rejects_tampered_prompt_and_decision_binding_even_with_new_hash(
             record_path=decision_copy,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-decision-tampered",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-decision-tampered").exists()
 
@@ -390,7 +390,7 @@ def test_replay_rejects_unsafe_or_mismatched_embedded_inputs_before_extraction(t
             record_path=old_format_path,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-old-format",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-old-format").exists()
 
@@ -403,7 +403,7 @@ def test_replay_rejects_unsafe_or_mismatched_embedded_inputs_before_extraction(t
             record_path=bad_rules_path,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-bad-rules",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-bad-rules").exists()
 
@@ -416,7 +416,7 @@ def test_replay_rejects_unsafe_or_mismatched_embedded_inputs_before_extraction(t
             record_path=bad_snapshot_path,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-bad-snapshot",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-bad-snapshot").exists()
 
@@ -431,7 +431,7 @@ def test_replay_rejects_unsafe_or_mismatched_embedded_inputs_before_extraction(t
             record_path=bad_repo_content_path,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-bad-repo-content",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-bad-repo-content").exists()
 
@@ -444,7 +444,7 @@ def test_replay_rejects_unsafe_or_mismatched_embedded_inputs_before_extraction(t
             record_path=hostile_git_path,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-hostile-git",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-hostile-git").exists()
 
@@ -464,7 +464,7 @@ def test_replay_rejects_unreachable_git_object_and_old_embedded_format_before_ex
             record_path=tampered,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-unreachable",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-unreachable").exists()
 
@@ -477,7 +477,7 @@ def test_replay_rejects_unreachable_git_object_and_old_embedded_format_before_ex
             record_path=old_path,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-old-format",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-old-format").exists()
 
@@ -499,7 +499,7 @@ def test_repo_branch_name_secret_is_rejected_before_record(tmp_path: Path) -> No
             kind="measurement",
             model="openai/gpt-5",
             user_response="confirm",
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
             extra_env={"EVAL_PROVIDER_KEY": secret},
         )
 
@@ -525,7 +525,7 @@ def test_repo_with_github_directory_replays(tmp_path: Path) -> None:
         record_path=record_path,
         records_dir=tmp_path / "records",
         work_dir=tmp_path / "work-github-replay",
-        runtime=ScenarioFakeRuntime(),
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
     )
     assert replay["status"] == "success"
     restored = tmp_path / "work-github-replay/inputs/repo/.github/workflows/ci.yml"
@@ -544,7 +544,7 @@ def test_replay_rejects_planted_worktree_file_before_extraction(tmp_path: Path) 
             record_path=tampered,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-planted-env",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-planted-env").exists()
 
@@ -573,7 +573,7 @@ def test_replay_rejects_planted_private_content_before_extraction(
             record_path=tampered,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-planted-content",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-planted-content").exists()
 
@@ -599,7 +599,7 @@ def test_replay_rejects_snapshot_manifest_digest_tampering_before_extraction(tmp
             record_path=tampered,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-tampered-snapshot-manifest",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-tampered-snapshot-manifest").exists()
 
@@ -644,7 +644,7 @@ def test_replay_rejects_embedded_index_secret_path_before_extraction(tmp_path: P
             record_path=tampered,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-index-secret-replay",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert secret_name not in str(excinfo.value)
     assert not (tmp_path / "work-index-secret-replay").exists()
@@ -694,7 +694,7 @@ def test_replay_rejects_snapshot_extra_file_before_extraction(tmp_path: Path) ->
             record_path=tampered,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-snapshot-extra-file",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-snapshot-extra-file").exists()
 
@@ -717,6 +717,6 @@ def test_replay_rejects_tampered_head_ref_before_extraction(tmp_path: Path) -> N
             record_path=tampered,
             records_dir=tmp_path / "records",
             work_dir=tmp_path / "work-head-ref",
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
     assert not (tmp_path / "work-head-ref").exists()

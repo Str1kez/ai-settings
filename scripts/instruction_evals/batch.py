@@ -34,7 +34,7 @@ from instruction_evals.profile_snapshot import (
     canonical_json_sha256,
     collect_secret_env,
 )
-from instruction_evals.sandbox_runtime import ContainerRuntime, DockerRuntime
+from instruction_evals.sandbox_runtime import DockerRuntime
 
 BATCH_SCHEMA_VERSION = 1
 BATCH_REPORT_SCHEMA_VERSION = 1
@@ -730,7 +730,7 @@ def run_pilot(
     config: BatchConfig,
     *,
     report_out: Path,
-    runtime: ContainerRuntime,
+    sandbox_instance: sandbox.Sandbox,
     baseline_report: Path | None = None,
 ) -> dict[str, Any]:
     try:
@@ -806,7 +806,7 @@ def run_pilot(
                 user_response=case.user_response,
                 timeout=config.timeout,
                 extra_env=extra_env,
-                runtime=runtime,
+                sandbox_instance=sandbox_instance,
                 rules_path=rules_entry.path,
             )
         except (OSError, ValueError, scenario.ScenarioError, sandbox.SandboxError) as exc:
@@ -875,7 +875,7 @@ def repeat_attempt(
     work_dir: Path,
     records_dir: Path,
     timeout: float | None = None,
-    runtime: ContainerRuntime,
+    sandbox_instance: sandbox.Sandbox,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
     if report.get("schema_version") != BATCH_REPORT_SCHEMA_VERSION:
@@ -907,7 +907,7 @@ def repeat_attempt(
             work_dir=work_dir,
             records_dir=records_dir,
             timeout=timeout,
-            runtime=runtime,
+            sandbox_instance=sandbox_instance,
         )
     except (OSError, ValueError, scenario.ScenarioError, sandbox.SandboxError) as exc:
         raise BatchError(f"cannot replay record {record_path_raw}: {exc}") from exc
@@ -959,7 +959,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = run_pilot(
                 config,
                 report_out=args.report_out,
-                runtime=DockerRuntime(),
+                sandbox_instance=sandbox.Sandbox(DockerRuntime()),
                 baseline_report=args.baseline_report,
             )
             outcomes = report.get("outcomes")
@@ -987,7 +987,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             work_dir=args.work_dir,
             records_dir=args.records_dir,
             timeout=args.timeout,
-            runtime=DockerRuntime(),
+            sandbox_instance=sandbox.Sandbox(DockerRuntime()),
             base_dir=Path(args.report).resolve().parent,
         )
         record_id = str(record.get("record_id"))

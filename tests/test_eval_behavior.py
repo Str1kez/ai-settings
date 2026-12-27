@@ -140,7 +140,7 @@ def _run_example(
         effort="high",
         agent=agent,
         user_response=user_response,
-        runtime=runtime or ScenarioFakeRuntime(),
+        sandbox_instance=sandbox.Sandbox(runtime or ScenarioFakeRuntime()),
     )
     return record, records_dir / f"{record['record_id']}.json"
 

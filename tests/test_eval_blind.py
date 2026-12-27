@@ -352,7 +352,7 @@ def test_container_judge_isolates_request_from_repo_rules_metadata_and_secrets()
     judge = blind.ContainerJudge(
         model="judge-provider/judge-model#high",
         secret_env={"OPENCODE_PROVIDER_KEY": "secret-value-should-not-leak"},
-        runtime=runtime,
+        sandbox_instance=sandbox.Sandbox(runtime),
     )
 
     result = blind.review_pair(pair, judge)
@@ -387,6 +387,25 @@ def test_container_judge_isolates_request_from_repo_rules_metadata_and_secrets()
         assert "rule-version-label" not in spec.command[-1]
 
 
+def test_container_judge_uses_provided_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _JudgeRuntime()
+    provided = sandbox.Sandbox(runtime)
+
+    def unexpected(*args: object, **kwargs: object) -> object:
+        raise AssertionError("ContainerJudge must not build another Sandbox")
+
+    monkeypatch.setattr(sandbox, "Sandbox", unexpected)
+    judge = blind.ContainerJudge(
+        model="judge-provider/judge-model",
+        sandbox_instance=provided,
+    )
+
+    result = blind.review_pair(_pair(), judge)
+
+    assert result["status"] == "ok"
+    assert len(runtime.measured) == 2
+
+
 def test_container_judge_prepares_empty_repo_and_maps_secret_env_to_selected_provider() -> None:
     pair = _pair()
     runtime = _JudgeRuntime()
@@ -394,7 +413,7 @@ def test_container_judge_prepares_empty_repo_and_maps_secret_env_to_selected_pro
     judge = blind.ContainerJudge(
         model="zai/glm-5.2",
         secret_env={"OPENCODE_PROVIDER_KEY": secret, "EVAL_PROVIDER_KEY": secret},
-        runtime=runtime,
+        sandbox_instance=sandbox.Sandbox(runtime),
     )
 
     result = blind.review_pair(pair, judge)
@@ -434,7 +453,7 @@ def test_container_judge_does_not_include_secret_values_in_errors() -> None:
         judge = blind.ContainerJudge(
             model="zai/glm-5.2",
             secret_env={"OPENCODE_PROVIDER_KEY": secret},
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
         )
         with pytest.raises(blind.JudgeError) as excinfo:
             judge.ask("request")
@@ -449,7 +468,9 @@ def judge_request_swap(pair: blind.BlindPair) -> str:
 
 def test_container_judge_rejects_disallowed_secret_env() -> None:
     with pytest.raises(blind.BlindError, match="secret env"):
-        blind.ContainerJudge(model="judge-provider/model", secret_env={"HOME": "x"}, runtime=_JudgeRuntime())
+        blind.ContainerJudge(
+            model="judge-provider/model", secret_env={"HOME": "x"}, sandbox_instance=sandbox.Sandbox(_JudgeRuntime())
+        )
 
 
 def test_load_record_rejects_unsupported_schema(tmp_path: Path) -> None:

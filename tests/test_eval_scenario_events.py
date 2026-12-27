@@ -136,7 +136,7 @@ def _run(tmp_path: Path, runtime: _EventsRuntime) -> dict[str, Any]:
         model="eval-stub/stub",
         effort="high",
         user_response="confirm",
-        runtime=runtime,
+        sandbox_instance=sandbox.Sandbox(runtime),
     )
 
 

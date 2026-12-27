@@ -32,7 +32,6 @@ from typing import Any
 from instruction_evals import sandbox
 from instruction_evals.profile_snapshot import ALLOWED_SECRET_ENV, ProfileSnapshotError, collect_secret_env
 from instruction_evals.sandbox_runtime import (
-    ContainerRuntime,
     ContainerRuntimeError,
     DockerRuntime,
     RunSpec,
@@ -268,8 +267,7 @@ class ContainerJudge(Judge):
         model: str,
         effort: str | None = None,
         secret_env: Mapping[str, str] | None = None,
-        runtime: ContainerRuntime,
-        image_ref: str = sandbox.IMAGE_REF,
+        sandbox_instance: sandbox.Sandbox,
         timeout: float = JUDGE_TIMEOUT,
     ) -> None:
         try:
@@ -284,10 +282,10 @@ class ContainerJudge(Judge):
             raise BlindError("timeout must be positive")
         self._selection = selection
         self._secret_env = secrets
-        self._runtime = runtime
-        self._image_ref = image_ref
+        self._sandbox = sandbox_instance
+        self._runtime = sandbox_instance.runtime
+        self._image_ref = sandbox_instance.image_ref
         self._timeout = timeout
-        self._sandbox = sandbox.Sandbox(self._runtime, image_ref=image_ref)
         self._image_id: str | None = None
 
     @property
@@ -642,7 +640,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=args.judge_model,
             effort=args.effort,
             secret_env=secret_env,
-            runtime=DockerRuntime(),
+            sandbox_instance=sandbox.Sandbox(DockerRuntime()),
             timeout=args.timeout,
         )
         result = review_records(record_a, record_b, judge)

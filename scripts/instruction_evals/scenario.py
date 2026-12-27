@@ -43,7 +43,6 @@ from instruction_evals.profile_snapshot import (
 )
 from instruction_evals.sandbox_runtime import (
     ContainerResult,
-    ContainerRuntime,
     ContainerRuntimeError,
     ContainerTimeoutError,
     DockerRuntime,
@@ -947,7 +946,7 @@ def _run_embedded_scenario(
     user_response: Mapping[str, object] | None,
     timeout: float,
     extra_env: Mapping[str, str],
-    runtime: ContainerRuntime,
+    sandbox_instance: sandbox.Sandbox,
     replay_of: str | None,
     prepared_work_dir: bool = False,
 ) -> dict[str, Any]:
@@ -1064,7 +1063,6 @@ def _run_embedded_scenario(
         _write_record(records_dir, redacted)
         return redacted
 
-    sandbox_instance = sandbox.Sandbox(runtime)
     attempt_id = f"{scenario.scenario_id[:40]}-{uuid.uuid4().hex[:8]}"
     try:
         attempt = sandbox_instance.prepare(
@@ -1314,7 +1312,7 @@ def run_scenario(
     user_response: str | None = None,
     timeout: float = 900.0,
     extra_env: Mapping[str, str] | None = None,
-    runtime: ContainerRuntime,
+    sandbox_instance: sandbox.Sandbox,
     replay_of: str | None = None,
     rules_path: Path | None = None,
     _prepared_work_dir: bool = False,
@@ -1378,7 +1376,7 @@ def run_scenario(
         user_response=selected_response,
         timeout=timeout,
         extra_env=secrets,
-        runtime=runtime,
+        sandbox_instance=sandbox_instance,
         replay_of=replay_of,
         prepared_work_dir=_prepared_work_dir,
     )
@@ -1490,7 +1488,7 @@ def replay_record(
     work_dir: Path,
     records_dir: Path,
     timeout: float | None = None,
-    runtime: ContainerRuntime,
+    sandbox_instance: sandbox.Sandbox,
 ) -> dict[str, Any]:
     path = Path(record_path)
     try:
@@ -1621,7 +1619,7 @@ def replay_record(
         user_response=user_key,
         timeout=effective_timeout,
         extra_env=extra_env,
-        runtime=runtime,
+        sandbox_instance=sandbox_instance,
         replay_of=original_id,
         _prepared_work_dir=True,
     )
@@ -1704,7 +1702,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 user_response=args.user_response,
                 timeout=args.timeout,
                 extra_env=extra_env,
-                runtime=DockerRuntime(),
+                sandbox_instance=sandbox.Sandbox(DockerRuntime()),
                 rules_path=args.rules,
             )
         else:
@@ -1713,7 +1711,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 work_dir=args.work_dir,
                 records_dir=args.records_dir,
                 timeout=args.timeout,
-                runtime=DockerRuntime(),
+                sandbox_instance=sandbox.Sandbox(DockerRuntime()),
             )
         record_id = str(record.get("record_id"))
         path = Path(args.records_dir) / f"{record_id}.json"

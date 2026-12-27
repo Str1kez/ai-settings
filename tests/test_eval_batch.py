@@ -155,7 +155,7 @@ def test_pilot_runs_only_selected_cases_with_both_versions_and_same_repeats(tmp_
     runtime = ScenarioFakeRuntime()
     report_path = tmp_path / "report.json"
 
-    report = batch.run_pilot(config, report_out=report_path, runtime=runtime)
+    report = batch.run_pilot(config, report_out=report_path, sandbox_instance=sandbox.Sandbox(runtime))
 
     assert report_path.is_file()
     assert report == cast(dict[str, Any], json.loads(report_path.read_text(encoding="utf-8")))
@@ -201,6 +201,40 @@ def test_pilot_runs_only_selected_cases_with_both_versions_and_same_repeats(tmp_
     assert cast(list[str], forecast["assumptions"])
 
 
+def test_pilot_and_repeat_use_provided_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = batch.load_batch_config(_write_config(tmp_path, pilot=("safe-confirm",), repeats=3))
+    pilot_runtime = ScenarioFakeRuntime()
+    pilot_sandbox = sandbox.Sandbox(pilot_runtime)
+    repeat_runtime = ScenarioFakeRuntime()
+    repeat_sandbox = sandbox.Sandbox(repeat_runtime)
+
+    def unexpected(*args: object, **kwargs: object) -> object:
+        raise AssertionError("batch must not build another Sandbox")
+
+    monkeypatch.setattr(sandbox, "Sandbox", unexpected)
+    report = batch.run_pilot(
+        config,
+        report_out=tmp_path / "report.json",
+        sandbox_instance=pilot_sandbox,
+    )
+
+    assert report["outcomes"] == {"completed": 3, "failed": 0, "skipped": 0}
+    assert len(pilot_runtime.measured_specs) == 6
+
+    replay = batch.repeat_attempt(
+        report,
+        case_id="safe-confirm",
+        version="A",
+        repeat=1,
+        work_dir=tmp_path / "repeat-work",
+        records_dir=config.records_dir,
+        sandbox_instance=repeat_sandbox,
+    )
+
+    assert replay["status"] == "success"
+    assert len(repeat_runtime.measured_specs) == 2
+
+
 def test_report_distinguishes_completed_failed_skipped_and_unknown_cost_is_not_zero(tmp_path: Path) -> None:
     config_path = _write_config(
         tmp_path,
@@ -218,7 +252,7 @@ def test_report_distinguishes_completed_failed_skipped_and_unknown_cost_is_not_z
         ]
     )
 
-    report = batch.run_pilot(config, report_out=tmp_path / "report.json", runtime=runtime)
+    report = batch.run_pilot(config, report_out=tmp_path / "report.json", sandbox_instance=sandbox.Sandbox(runtime))
 
     assert report["outcomes"] == {"completed": 1, "failed": 2, "skipped": 3}
     failed_by_repeat = {
@@ -256,7 +290,7 @@ def test_missing_price_keeps_tokens_in_report_and_withholds_forecast(tmp_path: P
         ]
     )
 
-    report = batch.run_pilot(config, report_out=tmp_path / "report.json", runtime=runtime)
+    report = batch.run_pilot(config, report_out=tmp_path / "report.json", sandbox_instance=sandbox.Sandbox(runtime))
 
     assert report["outcomes"] == {"completed": 3, "failed": 0, "skipped": 0}
     completed = cast(list[dict[str, Any]], report["attempts"])
@@ -278,7 +312,7 @@ def test_repeat_from_report_uses_replay_and_keeps_original_results(tmp_path: Pat
     config = batch.load_batch_config(config_path)
     runtime = ScenarioFakeRuntime(results=[sandbox_runtime.ContainerTimeoutError("timed out")])
     report_path = tmp_path / "report.json"
-    report = batch.run_pilot(config, report_out=report_path, runtime=runtime)
+    report = batch.run_pilot(config, report_out=report_path, sandbox_instance=sandbox.Sandbox(runtime))
     report_bytes = report_path.read_bytes()
     failed = _attempt_entry(report, "safe-confirm", "A", 1)
     assert failed["outcome"] == "failed"
@@ -292,7 +326,7 @@ def test_repeat_from_report_uses_replay_and_keeps_original_results(tmp_path: Pat
         repeat=1,
         work_dir=tmp_path / "replay-work",
         records_dir=config.records_dir,
-        runtime=ScenarioFakeRuntime(),
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
     )
 
     replay_path = config.records_dir / f"{replay['record_id']}.json"
@@ -314,7 +348,7 @@ def test_repeat_from_report_uses_replay_and_keeps_original_results(tmp_path: Pat
             repeat=99,
             work_dir=tmp_path / "missing-work",
             records_dir=config.records_dir,
-            runtime=ScenarioFakeRuntime(),
+            sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
         )
 
 
@@ -332,7 +366,7 @@ def test_batch_report_does_not_expose_secret_values_or_rules_content(
     report_path = tmp_path / "report.json"
 
     plan_text = json.dumps(batch.plan_batch(config))
-    report = batch.run_pilot(config, report_out=report_path, runtime=ScenarioFakeRuntime())
+    report = batch.run_pilot(config, report_out=report_path, sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()))
     report_text = report_path.read_text(encoding="utf-8")
 
     assert secret not in plan_text
@@ -373,7 +407,9 @@ def test_baseline_report_reuses_saved_a_attempts_and_runs_only_b(
     baseline_report = batch.run_pilot(
         baseline_config,
         report_out=baseline_report_path,
-        runtime=ScenarioFakeRuntime(results=[sandbox_runtime.ContainerTimeoutError("timed out")]),
+        sandbox_instance=sandbox.Sandbox(
+            ScenarioFakeRuntime(results=[sandbox_runtime.ContainerTimeoutError("timed out")])
+        ),
     )
     baseline_bytes = baseline_report_path.read_bytes()
     baseline_records = {path.name: path.read_bytes() for path in baseline_config.records_dir.glob("*.json")}
@@ -400,7 +436,9 @@ def test_baseline_report_reuses_saved_a_attempts_and_runs_only_b(
 
     report_path = tmp_path / "comparison-input" / "batch-report.json"
     runtime = ScenarioFakeRuntime()
-    report = batch.run_pilot(config, report_out=report_path, runtime=runtime, baseline_report=baseline_report_path)
+    report = batch.run_pilot(
+        config, report_out=report_path, sandbox_instance=sandbox.Sandbox(runtime), baseline_report=baseline_report_path
+    )
 
     assert len(runtime.measured_specs) == 6
     assert sorted(path.name for path in config.work_dir.iterdir()) == sorted(
@@ -455,7 +493,7 @@ def test_baseline_report_reuses_saved_a_attempts_and_runs_only_b(
                 batch.run_pilot(
                     bad_config,
                     report_out=tmp_path / "rejected-report.json",
-                    runtime=bad_runtime,
+                    sandbox_instance=sandbox.Sandbox(bad_runtime),
                     baseline_report=baseline_report_path,
                 )
             assert bad_runtime.measured_specs == []
@@ -491,7 +529,11 @@ def test_baseline_report_parameters_are_checked_before_any_b_attempt(tmp_path: P
         case_responses=(("safe-confirm", "confirm"), ("safe-refuse", "refuse")),
     )
     baseline_path = tmp_path / "baseline" / "batch-report.json"
-    batch.run_pilot(batch.load_batch_config(config_path), report_out=baseline_path, runtime=ScenarioFakeRuntime())
+    batch.run_pilot(
+        batch.load_batch_config(config_path),
+        report_out=baseline_path,
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
+    )
     original = cast(dict[str, Any], json.loads(config_path.read_text(encoding="utf-8")))
     baseline_payload = cast(dict[str, Any], json.loads(baseline_path.read_text(encoding="utf-8")))
     baseline_payload["plan"]["parameters"][field] = value
@@ -508,7 +550,7 @@ def test_baseline_report_parameters_are_checked_before_any_b_attempt(tmp_path: P
         batch.run_pilot(
             batch.load_batch_config(config_path),
             report_out=tmp_path / "rejected" / "batch-report.json",
-            runtime=runtime,
+            sandbox_instance=sandbox.Sandbox(runtime),
             baseline_report=baseline_path,
         )
 
@@ -529,7 +571,9 @@ def test_join_baseline_reports_merges_complementary_a_pilots_without_repaying(tm
     pilot_report = batch.run_pilot(
         batch.load_batch_config(config_path),
         report_out=pilot_report_path,
-        runtime=ScenarioFakeRuntime(results=[sandbox_runtime.ContainerTimeoutError("timed out")]),
+        sandbox_instance=sandbox.Sandbox(
+            ScenarioFakeRuntime(results=[sandbox_runtime.ContainerTimeoutError("timed out")])
+        ),
     )
     assert _attempt_entry(pilot_report, "safe-confirm", "A", 1)["outcome"] == "failed"
     pilot_bytes = pilot_report_path.read_bytes()
@@ -539,7 +583,7 @@ def test_join_baseline_reports_merges_complementary_a_pilots_without_repaying(tm
     batch.run_pilot(
         batch.load_batch_config(_edit_config(config_path, pilot=["safe-refuse"])),
         report_out=rest_report_path,
-        runtime=ScenarioFakeRuntime(),
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
     )
     rest_bytes = rest_report_path.read_bytes()
     records = tmp_path / "batch-config" / "records"
@@ -588,7 +632,9 @@ def test_join_baseline_reports_merges_complementary_a_pilots_without_repaying(tm
     ab_config = batch.load_batch_config(config_path)
     ab_report_path = tmp_path / "comparison" / "batch-report.json"
     runtime = ScenarioFakeRuntime()
-    report = batch.run_pilot(ab_config, report_out=ab_report_path, runtime=runtime, baseline_report=merged_path)
+    report = batch.run_pilot(
+        ab_config, report_out=ab_report_path, sandbox_instance=sandbox.Sandbox(runtime), baseline_report=merged_path
+    )
 
     assert len(runtime.measured_specs) == 12
     assert sorted(path.name for path in ab_config.work_dir.iterdir()) == sorted(
@@ -618,7 +664,11 @@ def test_join_baseline_reports_rejects_conflicts_and_mismatched_plans(tmp_path: 
     )
     original_config = cast(dict[str, Any], json.loads(config_path.read_text(encoding="utf-8")))
     first_path = tmp_path / "first" / "batch-report.json"
-    batch.run_pilot(batch.load_batch_config(config_path), report_out=first_path, runtime=ScenarioFakeRuntime())
+    batch.run_pilot(
+        batch.load_batch_config(config_path),
+        report_out=first_path,
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
+    )
     first_bytes = first_path.read_bytes()
     rules_path = config_path.parent / cast(dict[str, str], original_config["rules"]["A"])["path"]
 
@@ -630,7 +680,11 @@ def test_join_baseline_reports_rejects_conflicts_and_mismatched_plans(tmp_path: 
         if rules_suffix:
             rules_path.write_text(original_rules + rules_suffix, encoding="utf-8")
         try:
-            batch.run_pilot(batch.load_batch_config(config_path), report_out=path, runtime=ScenarioFakeRuntime())
+            batch.run_pilot(
+                batch.load_batch_config(config_path),
+                report_out=path,
+                sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
+            )
         finally:
             config_path.write_text(json.dumps(original_config, indent=2) + "\n", encoding="utf-8")
             rules_path.write_text(original_rules, encoding="utf-8")
@@ -683,7 +737,7 @@ def test_real_docker_batch_pilot_three_attempts_isolated_and_costed(tmp_path: Pa
     config = batch.load_batch_config(config_path)
     docker = sandbox.Sandbox(DockerRuntime())
 
-    report = batch.run_pilot(config, report_out=tmp_path / "report.json", runtime=docker.runtime)
+    report = batch.run_pilot(config, report_out=tmp_path / "report.json", sandbox_instance=docker)
 
     assert report["outcomes"] == {"completed": 3, "failed": 0, "skipped": 0}
     completed = cast(list[dict[str, Any]], report["attempts"])
@@ -724,7 +778,7 @@ def test_report_from_real_batch_uses_plan_parameters(tmp_path: Path) -> None:
     batch_payload = batch.run_pilot(
         batch.load_batch_config(config_path),
         report_out=tmp_path / "batch-report.json",
-        runtime=ScenarioFakeRuntime(),
+        sandbox_instance=sandbox.Sandbox(ScenarioFakeRuntime()),
     )
 
     built = report.build_report(batch_payload)
