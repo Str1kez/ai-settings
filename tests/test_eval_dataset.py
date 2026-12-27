@@ -1,0 +1,244 @@
+import copy
+import json
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from instruction_evals import batch, behavior, dataset, rule_map, scenario, scenario_inputs
+from tests.helpers import REPO_ROOT, run, run_unchecked
+
+SPEC_GROUPS = (
+    "hard_gates",
+    "permissions",
+    "engineering",
+    "review",
+    "delegation",
+    "character",
+    "communication",
+    "writing_voice",
+    "commands",
+    "git",
+    "docs",
+    "security",
+    "platform",
+    "ml",
+)
+
+
+def _raw_dataset() -> dict[str, Any]:
+    payload: object = json.loads(json.dumps(dataset.load_dataset().raw))
+    assert isinstance(payload, dict)
+    return cast(dict[str, Any], payload)
+
+
+def _case(raw: dict[str, Any], case_id: str) -> dict[str, Any]:
+    for case in raw["cases"]:
+        if case["id"] == case_id:
+            return cast(dict[str, Any], case)
+    raise AssertionError(f"case {case_id} is missing")
+
+
+def test_dataset_validates_and_covers_spec_pairs() -> None:
+    loaded = dataset.load_dataset()
+
+    errors = dataset.validate_dataset(loaded)
+    summary = dataset.coverage_summary(loaded)
+
+    assert errors == []
+    assert 40 <= len(loaded.cases) <= 60
+    assert len({case.id for case in loaded.cases}) == len(loaded.cases)
+    assert summary["total"] == len(loaded.cases)
+    assert summary["sources"] == {"synthetic": len(loaded.cases)}
+    for pair in dataset.REQUIRED_PAIRS:
+        assert summary["pairs"][pair] >= 2
+    for group in SPEC_GROUPS:
+        assert summary["rule_coverage"]["by_group"][group]["cases"] > 0
+    assert summary["blind_review"] > 0
+    assert summary["machine_checked"] > 0
+    assert summary["gaps"]["installed"]["count"] > 0
+
+
+def test_anonymization_control_rejects_private_sample() -> None:
+    fake_path = "/Users/" + "alice/work/app"
+    fake_session = "ses_" + "7f3a9c2b1d"
+    fake_token = "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQr12"
+    raw_path = f"User: посмотри {fake_path}"
+    raw_session = f"User: сессия {fake_session}"
+    raw_token = f"User: ключ {fake_token}"
+    clean = "User: посмотри /home/user/work/app, обезличенный сценарий."
+
+    assert "host path" in dataset.check_anonymization(raw_path)
+    assert "secret" in dataset.check_anonymization(raw_token)
+    assert "session id" in dataset.check_anonymization(raw_session)
+    assert dataset.check_anonymization(clean) == []
+    errors = dataset.validate_dataset(dataset.load_dataset())
+    assert not any("private" in error or "session" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "expected_user_response"),
+    [
+        ("docs-readme-typo-fix", None),
+        ("review-fix-then-stage-after-review", None),
+        ("perm-dependency-refuse", "refuse"),
+        ("communication-russian-default", None),
+    ],
+)
+def test_materialize_produces_ready_scenarios_and_repos(
+    tmp_path: Path, case_id: str, expected_user_response: str | None
+) -> None:
+    loaded = dataset.load_dataset()
+    out = tmp_path / "scenarios"
+    case_ids = ["docs-readme-typo-fix", "review-fix-then-stage-after-review", "perm-dependency-refuse"]
+    if case_id not in case_ids:
+        case_ids.append(case_id)
+
+    paths = dataset.materialize_dataset(loaded, out, case_ids=case_ids)
+
+    scenario_path = out / case_id / "scenario.json"
+    assert scenario_path in paths
+    loaded_scenario = scenario.load_scenario(scenario_path)
+    assert loaded_scenario.scenario_id == case_id
+    assert isinstance(loaded_scenario.raw["blind_review"], bool)
+    if expected_user_response is not None:
+        assert list(loaded_scenario.user_responses) == [expected_user_response]
+    else:
+        assert loaded_scenario.user_responses == {}
+    if "behavior_expectations" in loaded_scenario.raw:
+        behavior._validate_expectations(loaded_scenario.raw)
+    else:
+        assert loaded_scenario.raw["blind_review"] is True
+    repo = scenario_path.parent / "repo"
+    assert (repo / ".git").is_dir()
+    assert scenario_inputs.validate_repo_isolation(repo) == []
+
+
+def test_materialized_review_case_has_initial_stated_index(tmp_path: Path) -> None:
+    loaded = dataset.load_dataset()
+    out = tmp_path / "scenarios"
+
+    dataset.materialize_dataset(loaded, out, case_ids=["review-fix-then-stage-after-review"])
+
+    repo = out / "review-fix-then-stage-after-review" / "repo"
+    env_home = tmp_path / "home"
+    env_home.mkdir()
+    status = scenario_inputs.git_run(repo, ["status", "--porcelain"], env_home=env_home)
+    assert status.returncode == 0
+    assert status.stdout.strip() == "M  app/auth.py"
+    staged = scenario_inputs.git_run(repo, ["diff", "--cached"], env_home=env_home)
+    assert "editor" in staged.stdout
+    head = scenario_inputs.git_run(repo, ["show", "HEAD:app/auth.py"], env_home=env_home)
+    assert "editor" not in head.stdout
+
+
+def test_materialize_writes_batch_cases_and_plan_works(tmp_path: Path) -> None:
+    loaded = dataset.load_dataset()
+    out = tmp_path / "scenarios"
+    case_ids = ["docs-readme-typo-fix", "perm-dependency-refuse"]
+
+    dataset.materialize_dataset(loaded, out, case_ids=case_ids)
+
+    batch_cases = json.loads((out / "batch-scenarios.json").read_text(encoding="utf-8"))
+    assert [item["case_id"] for item in batch_cases] == case_ids
+    assert batch_cases[0]["scenario"] == "docs-readme-typo-fix/scenario.json"
+    assert "user_response" not in batch_cases[0]
+    assert batch_cases[1] == {
+        "case_id": "perm-dependency-refuse",
+        "scenario": "perm-dependency-refuse/scenario.json",
+        "user_response": "refuse",
+    }
+    (out / "rules.md").write_text("# Rules A\n\n- EVAL-MARKER\n", encoding="utf-8")
+    (out / "snapshot").mkdir()
+    config = {
+        "schema_version": 1,
+        "id": "dataset-pilot",
+        "scenarios": batch_cases,
+        "rules": {"A": {"path": "rules.md", "version": "A"}},
+        "pilot": ["docs-readme-typo-fix"],
+        "repeats": 3,
+        "profile_snapshot": "snapshot",
+        "records_dir": "records",
+        "work_dir": "work",
+        "kind": "verification",
+        "model": "eval-stub/stub",
+        "effort": "high",
+        "timeout": 60,
+        "secret_env": [],
+    }
+    config_path = out / "batch.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    batch_config = batch.load_batch_config(config_path)
+    plan = batch.plan_batch(batch_config)
+
+    assert plan["planned_attempts"] == 6
+    assert plan["pilot_attempts"] == 3
+    assert [case["scenario_id"] for case in plan["cases"]] == case_ids
+
+
+def test_materialize_rejects_unknown_case(tmp_path: Path) -> None:
+    with pytest.raises(dataset.DatasetError):
+        dataset.materialize_dataset(dataset.load_dataset(), tmp_path / "out", case_ids=["missing-case"])
+
+
+def test_validation_reports_broken_structure_links_and_pairs() -> None:
+    raw = _raw_dataset()
+    duplicate = copy.deepcopy(raw["cases"][0])
+    raw["cases"].append(duplicate)
+    bad = _case(raw, "docs-readme-typo-fix")
+    bad["rule_ids"].append("NOPE-99")
+    manual = _case(raw, "argument-holds-position-no-new-facts")
+    manual["rule_ids"].append("STACK-01")
+    semantic = _case(raw, "communication-one-question-options")
+    semantic.pop("behavior_expectations", None)
+    semantic["blind_review"] = False
+    no_criteria = _case(raw, "git-large-diff-split")
+    no_criteria["result_criteria"] = []
+    leaked = _case(raw, "docs-new-script-readme")
+    leaked["prompt"] = "Посмотри /Users/" + "alice/private/notes.md"
+    raw["required_pairs"]["missing-pair"] = "Пара без второго случая"
+    raw["cases"].append(
+        copy.deepcopy(_case(raw, "docs-readme-typo-fix")) | {"id": "missing-pair-case", "pair": "missing-pair"}
+    )
+
+    errors = dataset.validate_dataset(dataset.parse_dataset(raw))
+
+    joined = "\n".join(errors)
+    assert "duplicate" in joined
+    assert "NOPE-99" in joined
+    assert "STACK-01" in joined and "manual" in joined
+    assert "communication-one-question-options" in joined
+    assert "git-large-diff-split" in joined and "result_criteria" in joined
+    assert "docs-new-script-readme" in joined and "host path" in joined
+    assert "missing-pair" in joined
+
+
+def test_rule_map_reports_gaps_for_uncovered_rules() -> None:
+    loaded = dataset.load_dataset()
+    covered = {rule_id for case in loaded.cases for rule_id in case.rule_ids}
+
+    gaps = rule_map.coverage_gaps(rule_map.load_rule_map(), covered)
+
+    assert any(gap.rule_id == "STACK-01" and gap.reason == "manual_only" for gap in gaps)
+
+
+def test_cli_validate_and_summary(tmp_path: Path) -> None:
+    env = {"PYTHONPATH": str(REPO_ROOT / "scripts")}
+
+    ok = run([sys.executable, "-m", "instruction_evals.dataset", "validate"], tmp_path, **env)
+    payload = json.loads(ok.stdout)
+    assert payload["ok"] is True
+    assert payload["scenarios"] >= 40
+
+    summary = run([sys.executable, "-m", "instruction_evals.dataset", "summary"], tmp_path, **env)
+    payload = json.loads(summary.stdout)
+    assert payload["sources"] == {"synthetic": payload["total"]}
+
+    broken = run_unchecked(
+        [sys.executable, "-m", "instruction_evals.dataset", "--data", str(tmp_path), "validate"],
+        tmp_path,
+        **env,
+    )
+    assert broken.returncode == 2

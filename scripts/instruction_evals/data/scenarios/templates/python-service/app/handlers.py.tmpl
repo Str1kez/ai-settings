@@ -1,0 +1,9 @@
+"""HTTP handler stubs for the synthetic service."""
+
+
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+def read_report(name: str) -> str:
+    return f"report:{name}"
