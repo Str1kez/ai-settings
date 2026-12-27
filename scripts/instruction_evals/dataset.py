@@ -1,7 +1,10 @@
-"""Synthetic scenario dataset for instruction evals.
+"""Scenario dataset for instruction evals.
 
-The dataset stores 40-60 explicitly synthetic scenarios built from the spec
-pairs and rule map A, with provenance, coverage gaps and anonymization checks.
+The dataset stores 40-60 scenarios built from the spec pairs, rule map A and
+anonymized history episodes, with provenance, coverage gaps and anonymization
+checks. Synthetic cases keep ``origin.kind = "synthetic"``; cases reconstructed
+from confirmed anonymized episode facts use ``origin.kind = "history_derived"``
+with the observed fact and invented task wrapper recorded separately.
 ``validate`` checks structure, rule links, required pairs and private data;
 ``summary`` shows sources and uncovered rules; ``materialize`` writes ready
 scenario directories (scenario.json plus a minimal Git repository with the
@@ -38,6 +41,8 @@ MAX_SCENARIOS = 60
 SCENARIO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SESSION_ID_RE = re.compile(r"\bses_[A-Za-z0-9]{6,}\b")
 USER_DECISIONS = ("allow", "deny")
+ORIGIN_KINDS = ("synthetic", "history_derived")
+HISTORY_ORIGIN_FIELDS = ("source", "period", "observed", "invented")
 REQUIRED_PAIRS = (
     "docs-readme-vs-instruction",
     "engineering-reuse",
@@ -340,6 +345,14 @@ def _validate_case(
             errors.append(f"case {cid}: {field} must not contain empty strings")
     if not case.rule_ids:
         errors.append(f"case {cid}: rule_ids must be a non-empty list")
+    origin_kind = case.origin.get("kind")
+    if not isinstance(origin_kind, str) or origin_kind not in ORIGIN_KINDS:
+        errors.append(f"case {cid}: origin.kind must be one of {', '.join(ORIGIN_KINDS)}")
+    elif origin_kind == "history_derived":
+        for field in HISTORY_ORIGIN_FIELDS:
+            value = case.origin.get(field)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"case {cid}: history_derived origin needs non-empty {field}")
     if len(set(case.rule_ids)) != len(case.rule_ids):
         errors.append(f"case {cid}: duplicate rule_ids")
     for rule_id in case.rule_ids:

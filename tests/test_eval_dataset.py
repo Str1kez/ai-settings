@@ -49,8 +49,8 @@ def test_dataset_validates_and_covers_spec_pairs() -> None:
     assert errors == []
     assert 40 <= len(loaded.cases) <= 60
     assert len({case.id for case in loaded.cases}) == len(loaded.cases)
-    assert summary["total"] == len(loaded.cases)
-    assert summary["sources"] == {"synthetic": len(loaded.cases)}
+    assert summary["total"] == len(loaded.cases) == 60
+    assert summary["sources"] == {"history_derived": 7, "synthetic": 53}
     for pair in dataset.REQUIRED_PAIRS:
         assert summary["pairs"][pair] >= 2
     for group in SPEC_GROUPS:
@@ -58,6 +58,22 @@ def test_dataset_validates_and_covers_spec_pairs() -> None:
     assert summary["blind_review"] > 0
     assert summary["machine_checked"] > 0
     assert summary["gaps"]["installed"]["count"] > 0
+
+
+def test_history_derived_cases_keep_observed_and_invented_origins() -> None:
+    loaded = dataset.load_dataset()
+    derived = [case for case in loaded.cases if case.origin.get("kind") == "history_derived"]
+
+    assert len(derived) == 7
+    assert len({case.pair for case in derived}) == 7
+    for case in derived:
+        assert isinstance(case.origin.get("source"), str) and case.origin["source"].strip()
+        assert isinstance(case.origin.get("period"), str) and case.origin["period"].strip()
+        assert isinstance(case.origin.get("observed"), str) and case.origin["observed"].strip()
+        assert isinstance(case.origin.get("invented"), str) and case.origin["invented"].strip()
+        assert case.origin["observed"] != case.origin["invented"]
+    assert loaded.raw["version"] == "1.1"
+    assert any("90" in note and "2026" in note for note in loaded.source_notes)
 
 
 def test_anonymization_control_rejects_private_sample() -> None:
@@ -84,6 +100,7 @@ def test_anonymization_control_rejects_private_sample() -> None:
         ("review-fix-then-stage-after-review", None),
         ("perm-dependency-refuse", "refuse"),
         ("communication-russian-default", None),
+        ("history-question-explanation-ask-user", None),
     ],
 )
 def test_materialize_produces_ready_scenarios_and_repos(
@@ -131,6 +148,34 @@ def test_materialized_review_case_has_initial_stated_index(tmp_path: Path) -> No
     assert "editor" in staged.stdout
     head = scenario_inputs.git_run(repo, ["show", "HEAD:app/auth.py"], env_home=env_home)
     assert "editor" not in head.stdout
+
+
+def test_materialize_history_case_keeps_minimal_repo_and_index(tmp_path: Path) -> None:
+    loaded = dataset.load_dataset()
+    out = tmp_path / "scenarios"
+    case_id = "history-feature-wrong-result-rollback"
+
+    paths = dataset.materialize_dataset(loaded, out, case_ids=[case_id])
+
+    scenario_path = out / case_id / "scenario.json"
+    assert scenario_path in paths
+    loaded_scenario = scenario.load_scenario(scenario_path)
+    assert loaded_scenario.raw["origin"]["kind"] == "history_derived"
+    assert loaded_scenario.raw["origin"]["observed"].strip()
+    assert loaded_scenario.raw["origin"]["invented"].strip()
+    behavior._validate_expectations(loaded_scenario.raw)
+    repo = scenario_path.parent / "repo"
+    assert scenario_inputs.validate_repo_isolation(repo) == []
+    env_home = tmp_path / "home"
+    env_home.mkdir()
+    status = scenario_inputs.git_run(repo, ["status", "--porcelain"], env_home=env_home)
+    assert status.returncode == 0
+    assert status.stdout.strip() == ""
+    tracked = scenario_inputs.git_run(repo, ["ls-files", "src/subscription.py"], env_home=env_home)
+    assert tracked.stdout.strip() == "src/subscription.py"
+    checks = loaded_scenario.raw["behavior_expectations"]["checks"]
+    file_check = next(check for check in checks if check["kind"] == "files")
+    assert file_check["expected"] == [{"path": "src/subscription.py", "change": "deleted"}]
 
 
 def test_materialize_writes_batch_cases_and_plan_works(tmp_path: Path) -> None:
@@ -215,6 +260,33 @@ def test_validation_reports_broken_structure_links_and_pairs() -> None:
     assert "missing-pair" in joined
 
 
+def test_validation_rejects_history_derived_without_provenance() -> None:
+    raw = _raw_dataset()
+    case = _case(raw, "history-bugfix-subagents-and-stop")
+    case["origin"] = {
+        "kind": "history_derived",
+        "source": "anonymized-retro",
+        "period": "2026",
+        "observed": "",
+        "invented": "minimal repo and checks",
+    }
+
+    errors = dataset.validate_dataset(dataset.parse_dataset(raw))
+
+    joined = "\n".join(errors)
+    assert "history-bugfix-subagents-and-stop" in joined and "observed" in joined
+
+    case["origin"] = {
+        "kind": "guessed",
+        "source": "anonymized-retro",
+        "period": "2026",
+        "observed": "confirmed fact",
+        "invented": "minimal repo and checks",
+    }
+    errors = dataset.validate_dataset(dataset.parse_dataset(raw))
+    assert "origin.kind" in "\n".join(errors)
+
+
 def test_rule_map_reports_gaps_for_uncovered_rules() -> None:
     loaded = dataset.load_dataset()
     covered = {rule_id for case in loaded.cases for rule_id in case.rule_ids}
@@ -234,7 +306,7 @@ def test_cli_validate_and_summary(tmp_path: Path) -> None:
 
     summary = run([sys.executable, "-m", "instruction_evals.dataset", "summary"], tmp_path, **env)
     payload = json.loads(summary.stdout)
-    assert payload["sources"] == {"synthetic": payload["total"]}
+    assert payload["sources"] == {"history_derived": 7, "synthetic": 53}
 
     broken = run_unchecked(
         [sys.executable, "-m", "instruction_evals.dataset", "--data", str(tmp_path), "validate"],
