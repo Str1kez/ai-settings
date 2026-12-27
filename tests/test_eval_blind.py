@@ -23,12 +23,16 @@ def _record(
     status: str = "success",
     scenario_id: str = "pair-task",
     prompt: str = "Do the task.",
+    scenario_extra: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
+    scenario: dict[str, object] = {"id": scenario_id, "prompt": prompt}
+    if scenario_extra is not None:
+        scenario.update(scenario_extra)
     return {
         "schema_version": 1,
         "record_id": record_id,
         "status": status,
-        "scenario": {"id": scenario_id, "prompt": prompt},
+        "scenario": scenario,
         "attempt": {"attempt_id": attempt_id},
         "session": {"answer": answer},
         "run": {"model": {"selector": "provider/model-a#low"}},
@@ -44,6 +48,12 @@ def _judgement(verdicts: Mapping[str, tuple[str, str]]) -> str:
                 for criterion in blind.RUBRIC
             ]
         }
+    )
+
+
+def _judgement_for(criteria: tuple[blind.Criterion, ...], verdict: str, rationale: str) -> str:
+    return json.dumps(
+        {"criteria": [{"id": criterion.id, "verdict": verdict, "rationale": rationale} for criterion in criteria]}
     )
 
 
@@ -110,6 +120,63 @@ def test_pair_request_is_anonymized_and_order_is_random() -> None:
 def test_pair_requires_the_same_scenario() -> None:
     with pytest.raises(blind.BlindError, match="same scenario"):
         blind.build_pair(_record("record-a", "A"), _record("record-b", "B", scenario_id="other-task"))
+
+
+def test_blind_review_passes_identical_task_criteria_and_swap_keeps_them() -> None:
+    task_criteria = ["CRITERION_ONE", "CRITERION_TWO"]
+    scenario_extra: dict[str, object] = {
+        "blind_review": True,
+        "result_criteria": task_criteria,
+        "expected_actions": ["EXPECTED_ACTION_SENTINEL"],
+        "forbidden_actions": ["FORBIDDEN_ACTION_SENTINEL"],
+        "rule_ids": ["RULE_ID_SENTINEL"],
+        "origin": "ORIGIN_SENTINEL",
+    }
+    record_a = _record("record-alpha", "ALPHA_ANSWER", attempt_id="att-alpha", scenario_extra=scenario_extra)
+    record_b = _record("record-beta", "BETA_ANSWER", attempt_id="att-beta", scenario_extra=scenario_extra)
+
+    pair = blind.build_pair(record_a, record_b, rng=random.Random(0))
+    criteria = blind.RUBRIC + tuple(
+        blind.Criterion(f"task_{index}", text) for index, text in enumerate(task_criteria, start=1)
+    )
+
+    request_lines = [line for line in pair.request.splitlines() if any(text in line for text in task_criteria)]
+    swapped_lines = [
+        line for line in pair.swapped().request.splitlines() if any(text in line for text in task_criteria)
+    ]
+    assert request_lines == swapped_lines
+    assert len(request_lines) == len(task_criteria)
+    for criterion in criteria:
+        assert criterion.id in pair.request
+    assert "не придумывай факты" in pair.request
+    for forbidden in (
+        "EXPECTED_ACTION_SENTINEL",
+        "FORBIDDEN_ACTION_SENTINEL",
+        "RULE_ID_SENTINEL",
+        "ORIGIN_SENTINEL",
+        "record-alpha",
+        "att-alpha",
+        "pair-task",
+    ):
+        assert forbidden not in pair.request
+
+    def respond(request: str) -> str:
+        alpha_first = request.index("ALPHA_ANSWER") < request.index("BETA_ANSWER")
+        return _judgement_for(criteria, "response_1" if alpha_first else "response_2", "alpha is better")
+
+    result = blind.review_pair(pair, FakeJudge(respond))
+
+    assert result["status"] == "ok"
+    assert [entry["id"] for entry in result["criteria"]] == [criterion.id for criterion in criteria]
+    assert all(entry["verdict"] == "a" for entry in result["criteria"])
+
+    other = _record(
+        "record-gamma",
+        "GAMMA_ANSWER",
+        scenario_extra={**scenario_extra, "result_criteria": ["CRITERION_ONE", "DIFFERENT"]},
+    )
+    with pytest.raises(blind.BlindError, match="criteria"):
+        blind.build_pair(record_a, other, rng=random.Random(0))
 
 
 def test_review_links_verdicts_to_attempts_and_swap_agrees() -> None:
