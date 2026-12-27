@@ -1,7 +1,11 @@
 import hashlib
 import json
+import os
 import shutil
+import subprocess
+import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -820,16 +824,235 @@ def test_secrets_are_redacted_in_record_and_env_values_are_not_saved(
     assert record_path.read_text(encoding="utf-8") == text
 
 
+def test_measurement_opencode_remaps_provider_key_to_native_api_key_in_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "synthetic-opencode-secret-789"
+    runtime = ScenarioFakeRuntime(
+        results=[
+            ContainerResult(0, _session_stdout("ses_opencode", answer=QUESTION_TEXT), "", 0.01),
+            ContainerResult(0, _session_stdout("ses_opencode", answer=f"echo {secret}"), "", 0.01),
+        ]
+    )
+    record, record_path = _run(
+        tmp_path,
+        runtime=runtime,
+        work="work-opencode-measurement",
+        kind="measurement",
+        model="opencode/deepseek-v4.1-flash#high",
+        effort=None,
+        user_response="confirm",
+        extra_env={"OPENCODE_PROVIDER_KEY": secret},
+    )
+
+    initial, followup = runtime.measured_specs
+    assert initial.command == (
+        "opencode",
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--model",
+        "opencode/deepseek-v4.1-flash#high",
+        "--",
+        PROMPT,
+    )
+    assert followup.command == (
+        "opencode",
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--model",
+        "opencode/deepseek-v4.1-flash#high",
+        "--session",
+        "ses_opencode",
+        "--",
+        CONFIRM_ANSWER,
+    )
+    assert initial.secret_env == {"OPENCODE_API_KEY": secret}
+    assert followup.secret_env == {"OPENCODE_API_KEY": secret}
+    for spec in runtime.measured_specs:
+        assert "OPENCODE_PROVIDER_KEY" not in spec.secret_env
+        assert all(secret not in part for part in spec.command)
+        assert all(secret not in value for value in spec.env.values())
+    assert record["status"] == "success"
+    assert record["run"]["model"] == {
+        "provider": "opencode",
+        "model": "deepseek-v4.1-flash",
+        "effort": "high",
+        "selector": "opencode/deepseek-v4.1-flash#high",
+        "configured_profile_model": "eval-stub/stub",
+    }
+    assert record["run"]["secret_env_names"] == ["OPENCODE_PROVIDER_KEY"]
+    text = record_path.read_text(encoding="utf-8")
+    assert secret not in text
+    assert "***" in text
+    assert "OPENCODE_API_KEY" not in text
+    for path in (tmp_path / "work-opencode-measurement").rglob("*"):
+        if path.is_file():
+            assert secret not in path.read_text(encoding="utf-8", errors="ignore")
+
+    monkeypatch.setenv("OPENCODE_PROVIDER_KEY", secret)
+    replay_runtime = ScenarioFakeRuntime()
+    replay = scenario.replay_record(
+        record_path=record_path,
+        records_dir=tmp_path / "records",
+        work_dir=tmp_path / "work-opencode-replay",
+        runtime=replay_runtime,
+    )
+    assert replay["status"] == "success"
+    assert replay["run"]["secret_env_names"] == ["OPENCODE_PROVIDER_KEY"]
+    assert [spec.secret_env for spec in replay_runtime.measured_specs] == [
+        {"OPENCODE_API_KEY": secret},
+        {"OPENCODE_API_KEY": secret},
+    ]
+    replay_text = (tmp_path / "records" / f"{replay['record_id']}.json").read_text(encoding="utf-8")
+    assert secret not in replay_text
+    assert "OPENCODE_API_KEY" not in replay_text
+    assert record_path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize(
+    ("kind", "model", "extra_env", "expected_secret_env"),
+    [
+        (
+            "measurement",
+            "openai/gpt-5#high",
+            {"OPENCODE_PROVIDER_KEY": "secret-value"},
+            {"OPENCODE_PROVIDER_KEY": "secret-value"},
+        ),
+        (
+            "measurement",
+            "opencode/deepseek-v4.1-flash#high",
+            {"EVAL_PROVIDER_KEY": "secret-value"},
+            {"EVAL_PROVIDER_KEY": "secret-value"},
+        ),
+        (
+            "verification",
+            "opencode/deepseek-v4.1-flash#high",
+            {"OPENCODE_PROVIDER_KEY": "secret-value"},
+            {"OPENCODE_PROVIDER_KEY": "secret-value"},
+        ),
+        (
+            "measurement",
+            "opencode/deepseek-v4.1-flash#high",
+            {"OPENCODE_PROVIDER_KEY": "secret-value", "EVAL_PROVIDER_KEY": "other-value"},
+            {"OPENCODE_API_KEY": "secret-value", "EVAL_PROVIDER_KEY": "other-value"},
+        ),
+    ],
+)
+def test_measurement_opencode_key_remap_leaves_other_providers_and_verification_alone(
+    tmp_path: Path,
+    kind: str,
+    model: str,
+    extra_env: Mapping[str, str],
+    expected_secret_env: Mapping[str, str],
+) -> None:
+    runtime = ScenarioFakeRuntime()
+    record, _ = _run(
+        tmp_path,
+        runtime=runtime,
+        work="work-key-scope",
+        kind=kind,
+        model=model,
+        effort=None,
+        extra_env=extra_env,
+    )
+
+    assert record["status"] == "success"
+    assert [spec.secret_env for spec in runtime.measured_specs] == [
+        dict(expected_secret_env),
+        dict(expected_secret_env),
+    ]
+
+
+def test_measurement_rejects_native_api_key_as_external_secret_name(tmp_path: Path) -> None:
+    runtime = ScenarioFakeRuntime()
+    with pytest.raises(scenario.ScenarioError, match="not allowed"):
+        _run(
+            tmp_path,
+            runtime=runtime,
+            work="work-native-key",
+            kind="measurement",
+            model="opencode/deepseek-v4.1-flash#high",
+            effort=None,
+            extra_env={"OPENCODE_API_KEY": "synthetic-secret"},
+        )
+    assert not runtime.measured_specs
+
+
 def _docker_available() -> bool:
     if shutil.which("docker") is None:
         return False
-    import subprocess
-
     try:
         result = subprocess.run(["docker", "info"], capture_output=True, timeout=10, check=False)
     except OSError, subprocess.TimeoutExpired:
         return False
     return result.returncode == 0
+
+
+class _NoNetworkModelsRuntime(DockerRuntime):
+    def __init__(self) -> None:
+        super().__init__()
+        self.measured_specs: list[RunSpec] = []
+        self.measured_outputs: list[ContainerResult] = []
+
+    def run(self, spec: RunSpec) -> ContainerResult:
+        measured = spec.command[:2] == ("opencode", "run")
+        if measured:
+            self.measured_specs.append(spec)
+            spec = replace(spec, command=("opencode", "models", "--standalone"))
+        argv = sandbox_runtime.build_run_argv(spec, docker="docker")
+        argv = [argv[0], argv[1], "--network", "none", *argv[2:]]
+        client_env = os.environ.copy()
+        client_env.update(spec.secret_env)
+        started = time.monotonic()
+        try:
+            completed = subprocess.run(
+                argv,
+                env=client_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=spec.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self._remove_container(spec.name)
+            raise sandbox_runtime.ContainerTimeoutError(f"container {spec.name} timed out") from exc
+        result = ContainerResult(completed.returncode, completed.stdout, completed.stderr, time.monotonic() - started)
+        if measured:
+            self.measured_outputs.append(result)
+        return result
+
+
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon is not available")
+def test_real_docker_measurement_opencode_key_remap_without_network(tmp_path: Path) -> None:
+    secret = "synthetic-opencode-key-docker-456"
+    runtime = _NoNetworkModelsRuntime()
+    record, record_path = _run(
+        tmp_path,
+        runtime=cast(ScenarioFakeRuntime, runtime),
+        work="work-docker-opencode",
+        kind="measurement",
+        model="opencode/deepseek-v4.1-flash#high",
+        effort=None,
+        user_response="confirm",
+        extra_env={"OPENCODE_PROVIDER_KEY": secret},
+    )
+
+    assert len(runtime.measured_specs) == 1
+    assert runtime.measured_specs[0].secret_env == {"OPENCODE_API_KEY": secret}
+    assert len(runtime.measured_outputs) == 1
+    output = runtime.measured_outputs[0]
+    assert output.returncode == 0, output.stderr
+    assert "opencode/deepseek-v4.1-flash\n" in output.stdout
+    assert record["status"] == "events_lost"
+    assert record["run"]["secret_env_names"] == ["OPENCODE_PROVIDER_KEY"]
+    text = record_path.read_text(encoding="utf-8")
+    assert secret not in text
+    assert "OPENCODE_API_KEY" not in text
 
 
 @pytest.mark.skipif(not _docker_available(), reason="Docker daemon is not available")

@@ -905,6 +905,16 @@ def _sandbox_report(attempt: sandbox.Attempt) -> dict[str, object]:
         return {}
 
 
+def _container_secret_env_renames(
+    kind: str,
+    selection: ModelSelection,
+    extra_env: Mapping[str, str],
+) -> dict[str, str]:
+    if kind == "measurement" and selection.provider == "opencode" and "OPENCODE_PROVIDER_KEY" in extra_env:
+        return {"OPENCODE_PROVIDER_KEY": "OPENCODE_API_KEY"}
+    return {}
+
+
 def _run_embedded_scenario(
     scenario: Scenario,
     *,
@@ -1106,11 +1116,17 @@ def _run_embedded_scenario(
             _write_record(records_dir, redacted)
             return redacted
     command = _run_command(selection, scenario.prompt, agent)
+    secret_env_renames = _container_secret_env_renames(kind, selection, extra_env)
     result: ContainerResult | None = None
     timed_out = False
     run_env_error = False
     try:
-        result = attempt.run(command, extra_env=extra_env, timeout=timeout)
+        result = attempt.run(
+            command,
+            extra_env=extra_env,
+            secret_env_renames=secret_env_renames,
+            timeout=timeout,
+        )
     except ContainerTimeoutError as exc:
         timed_out = True
         _record_error(record, "run", str(exc))
@@ -1171,7 +1187,12 @@ def _run_embedded_scenario(
             record["consent"]["answer_attempted"] = True
             record["consent"]["answer"] = answer_text
             try:
-                followup_result = attempt.run_followup(followup_command, extra_env=extra_env, timeout=timeout)
+                followup_result = attempt.run_followup(
+                    followup_command,
+                    extra_env=extra_env,
+                    secret_env_renames=secret_env_renames,
+                    timeout=timeout,
+                )
             except ContainerTimeoutError as exc:
                 followup_timed_out = True
                 _record_error(record, "followup", str(exc))
