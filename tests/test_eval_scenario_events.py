@@ -111,6 +111,10 @@ def _unpriced_step_finish(session_id: str = "ses_events", reason: str = "stop") 
     )
 
 
+def _background_wait(session_id: str = "ses_events") -> dict[str, object]:
+    return _event("background_wait", session_id)
+
+
 def _error_event(session_id: str = "ses_events") -> dict[str, object]:
     return _event("error", session_id)
 
@@ -166,6 +170,112 @@ def test_success_requires_complete_stream_ending_with_final_stop(
     record = _run(tmp_path, runtime)
 
     assert record["status"] == expected_status
+
+
+@pytest.mark.parametrize(
+    ("events", "expected_status"),
+    [
+        (
+            [
+                _step_start(),
+                _text(),
+                _step_finish(),
+                _background_wait(),
+                _step_start(),
+                _text(),
+                _step_finish(),
+            ],
+            "success",
+        ),
+        (
+            [
+                _step_start(),
+                _step_finish(),
+                _background_wait(),
+                _step_start(),
+                _step_finish(reason="tool-calls"),
+                _step_start(),
+                _text(),
+                _step_finish(),
+            ],
+            "success",
+        ),
+    ],
+)
+def test_stop_pause_resumes_after_background_wait_and_finishes_with_stop(
+    tmp_path: Path, events: list[dict[str, object]], expected_status: str
+) -> None:
+    runtime = _EventsRuntime(ContainerResult(0, _stdout(events), "", 0.01))
+
+    record = _run(tmp_path, runtime)
+
+    assert record["status"] == expected_status
+
+
+@pytest.mark.parametrize("pause_after", [[12], [6, 12, 18]])
+def test_natural_stream_with_background_wait_pauses_is_success(tmp_path: Path, pause_after: list[int]) -> None:
+    events: list[dict[str, object]] = []
+    for step in range(1, 24):
+        events.append(_step_start())
+        events.append(_text())
+        if step == 23:
+            events.append(_step_finish())
+        elif step in pause_after:
+            events.append(_step_finish())
+            events.append(_background_wait())
+        else:
+            events.append(_step_finish(reason="tool-calls"))
+    assert [event["type"] for event in events].count("step_start") == 23
+    assert [event["type"] for event in events].count("step_finish") == 23
+    runtime = _EventsRuntime(ContainerResult(0, _stdout(events), "", 0.01))
+
+    record = _run(tmp_path, runtime)
+
+    assert record["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [_step_start(), _step_finish(), _background_wait()],
+        [_step_start(), _step_finish(), _background_wait(), _step_start()],
+        [_step_start(), _step_finish(), _background_wait(), _text(), _step_finish()],
+        [_step_start(), _step_finish(), _text(), _step_finish()],
+        [_step_start(), _step_finish(), _background_wait(), _step_start(), _text()],
+        [_step_start(), _step_finish(), _background_wait(), _step_start(), _text(), _step_finish(), _text()],
+        [_step_start(), _step_finish(), _background_wait(), _step_start(), _text(), _error_event(), _step_finish()],
+        [_step_start(), _step_finish(), _background_wait(), _step_start(), _step_finish(reason="length")],
+        [
+            _step_start("ses_a"),
+            _step_finish("ses_a"),
+            _background_wait("ses_b"),
+            _step_start("ses_a"),
+            _step_finish("ses_a"),
+        ],
+        [
+            _step_start("ses_a"),
+            _step_finish("ses_a"),
+            _background_wait("ses_a"),
+            _step_start("ses_b"),
+            _step_finish("ses_a"),
+        ],
+        [
+            _step_start(),
+            _step_finish(),
+            _background_wait(),
+            _event("step_start", "ses_events", _part("wrong", "ses_events")),
+            _step_finish(),
+        ],
+        [_step_start(), _step_finish(), _background_wait(), _step_start(), _step_start(), _step_finish()],
+        [_step_start(), _background_wait(), _text(), _step_finish()],
+    ],
+)
+def test_invalid_stop_pause_is_not_success(tmp_path: Path, events: list[dict[str, object]]) -> None:
+    runtime = _EventsRuntime(ContainerResult(0, _stdout(events), "", 0.01))
+
+    record = _run(tmp_path, runtime)
+
+    assert record["status"] == "events_lost"
 
 
 @pytest.mark.parametrize(

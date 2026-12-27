@@ -654,11 +654,17 @@ def _event_session_id(event: Mapping[str, Any]) -> tuple[str | None, str | None]
 
 
 def _validate_session_events(events: Sequence[Mapping[str, Any]]) -> tuple[str | None, list[str]]:
-    """Check the OpenCode 2.6.7 JSONL stream for a complete final step."""
+    """Check the OpenCode 2.6.7 JSONL stream for balanced steps and a final stop.
+
+    A step may finish with ``stop`` before the stream ends only when OpenCode
+    pauses with ``background_wait`` and resumes with the next ``step_start``;
+    any other tail after a stop is invalid.
+    """
     issues: list[str] = []
     session_id: str | None = None
     step_open = False
-    stop_seen = False
+    final_stop = False
+    awaiting: str | None = None
     last_index = len(events) - 1
 
     def add(issue: str) -> None:
@@ -676,8 +682,18 @@ def _validate_session_events(events: Sequence[Mapping[str, Any]]) -> tuple[str |
             session_id = event_id
         elif event_id != session_id:
             add("session events mix session ids")
-        if stop_seen:
+        if awaiting == "background_wait":
+            if event_type == "background_wait":
+                awaiting = "step_start"
+                continue
             add("session event stream continues after a stop event")
+            awaiting = None
+        elif awaiting == "step_start":
+            awaiting = None
+            if event_type != "step_start":
+                add("background_wait event is not followed by a step_start event")
+        elif event_type == "background_wait":
+            add("background_wait event appears outside a stop pause")
         if event_type == "error":
             add("session reported an error event")
         part = event.get("part")
@@ -697,14 +713,16 @@ def _validate_session_events(events: Sequence[Mapping[str, Any]]) -> tuple[str |
                 reason = part.get("reason")
                 if not isinstance(reason, str) or not reason:
                     add("step_finish event has no finish reason")
-                elif reason == "stop" and index == last_index:
-                    stop_seen = True
                 elif reason == "stop":
-                    add("session event stream continues after a stop event")
-                    stop_seen = True
+                    if index == last_index:
+                        final_stop = True
+                    else:
+                        awaiting = "background_wait"
     if step_open:
         add("step_start event has no matching step_finish event")
-    if not stop_seen:
+    if awaiting is not None:
+        add("session event stream has no resuming step_start after the stop event")
+    if not final_stop:
         add("session event stream has no final stop event")
     return session_id, issues
 
