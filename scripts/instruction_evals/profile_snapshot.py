@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -22,6 +23,21 @@ SNAPSHOT_SCHEMA_VERSION = 1
 SNAPSHOT_MANIFEST = "manifest.json"
 SNAPSHOT_HOME_REL = Path("home/.config/opencode")
 ALLOWED_SECRET_ENV = frozenset({"OPENCODE_PROVIDER_KEY", "EVAL_PROVIDER_KEY"})
+
+
+def collect_secret_env(names: Sequence[str]) -> dict[str, str]:
+    disallowed = sorted(set(names) - ALLOWED_SECRET_ENV)
+    if disallowed:
+        raise ProfileSnapshotError(f"secret env is not allowed: {', '.join(disallowed)}")
+    values: dict[str, str] = {}
+    for name in names:
+        value = os.environ.get(name)
+        if value is None:
+            raise ProfileSnapshotError(f"secret env {name} is not set in this process")
+        values[name] = value
+    return values
+
+
 SNAPSHOT_MANIFEST_VERSION = 1
 
 _ENV_REF_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")

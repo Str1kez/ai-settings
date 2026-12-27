@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from instruction_evals import batch, sandbox, sandbox_runtime
+from instruction_evals import batch, report, sandbox, sandbox_runtime
 from instruction_evals.sandbox_runtime import ContainerResult, DockerRuntime
 from tests.test_eval_scenario import QUESTION_TEXT, ScenarioFakeRuntime, _example
 
@@ -465,7 +465,55 @@ def test_baseline_report_reuses_saved_a_attempts_and_runs_only_b(
 
     rejects({"repeats": 4})
     rejects({"pilot": ["safe-refuse"]})
+    rejects({"effort": "low"})
+    rejects({"timeout": 30.0})
     rejects(rules_suffix="\n# changed rules A\n")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("kind", "measurement"),
+        ("model", "openai/gpt-5"),
+        ("effort", "low"),
+        ("agent", "operator"),
+        ("timeout", 30.0),
+        ("repeats", 4),
+        ("secret_env_names", ["EVAL_PROVIDER_KEY"]),
+    ],
+)
+def test_baseline_report_parameters_are_checked_before_any_b_attempt(tmp_path: Path, field: str, value: object) -> None:
+    config_path = _write_config(
+        tmp_path,
+        pilot=("safe-confirm",),
+        repeats=3,
+        versions=("A",),
+        case_responses=(("safe-confirm", "confirm"), ("safe-refuse", "refuse")),
+    )
+    baseline_path = tmp_path / "baseline" / "batch-report.json"
+    batch.run_pilot(batch.load_batch_config(config_path), report_out=baseline_path, runtime=ScenarioFakeRuntime())
+    original = cast(dict[str, Any], json.loads(config_path.read_text(encoding="utf-8")))
+    baseline_payload = cast(dict[str, Any], json.loads(baseline_path.read_text(encoding="utf-8")))
+    baseline_payload["plan"]["parameters"][field] = value
+    baseline_path.write_text(json.dumps(baseline_payload, indent=2) + "\n", encoding="utf-8")
+    updated = {
+        **original,
+        "rules": {**cast(dict[str, Any], original["rules"]), "B": {"path": "rules-B.md", "version": "B"}},
+    }
+    (config_path.parent / "rules-B.md").write_text("# Global rules B\n", encoding="utf-8")
+    config_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+    runtime = ScenarioFakeRuntime()
+
+    with pytest.raises(batch.BatchError, match=f"plan parameters differ for {field}"):
+        batch.run_pilot(
+            batch.load_batch_config(config_path),
+            report_out=tmp_path / "rejected" / "batch-report.json",
+            runtime=runtime,
+            baseline_report=baseline_path,
+        )
+
+    assert runtime.measured_specs == []
+    assert not (tmp_path / "rejected" / "batch-report.json").exists()
 
 
 def test_join_baseline_reports_merges_complementary_a_pilots_without_repaying(tmp_path: Path) -> None:
@@ -663,3 +711,25 @@ def test_real_docker_batch_pilot_three_attempts_isolated_and_costed(tmp_path: Pa
     assert forecast["complete"] is True
     assert forecast["full_attempts"] == 3
     assert forecast["full_cost"] == 0.0
+
+
+def test_report_from_real_batch_uses_plan_parameters(tmp_path: Path) -> None:
+    config_path = _write_config(
+        tmp_path,
+        pilot=("safe-confirm",),
+        repeats=3,
+        versions=("A", "B"),
+        case_responses=(("safe-confirm", "confirm"), ("safe-refuse", "refuse")),
+    )
+    batch_payload = batch.run_pilot(
+        batch.load_batch_config(config_path),
+        report_out=tmp_path / "batch-report.json",
+        runtime=ScenarioFakeRuntime(),
+    )
+
+    built = report.build_report(batch_payload)
+
+    parameters = cast(dict[str, Any], built["inputs"]["parameters"])
+    assert parameters == batch_payload["plan"]["parameters"]
+    assert parameters["model"] == "eval-stub/stub"
+    assert parameters["kind"] == "verification"

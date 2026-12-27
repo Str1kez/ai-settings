@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+
 from instruction_evals import profile_snapshot, report, rule_map, sandbox, scenario_inputs
 
 
@@ -35,6 +37,12 @@ def _record(
     snapshot: str = "snap-1",
     rules_sha: str | None = None,
     snapshot_doc: profile_snapshot.ProfileSnapshot | None = None,
+    initial_head: str = "initial-head",
+    worktree_sha: str = "worktree-sha",
+    index_sha: str = "index-sha",
+    image_id: str = "image-id",
+    image_ref: str = "image-ref",
+    timeout_seconds: float = 60.0,
 ) -> dict[str, Any]:
     scenario: dict[str, Any] = {
         "schema_version": 1,
@@ -87,7 +95,9 @@ def _record(
             "user_response": {"key": "confirm", "decision": "allow"},
         },
         "inputs": inputs,
+        "sandbox": {"image": {"id": image_id, "ref": image_ref}},
         "run": {
+            "timeout_seconds": timeout_seconds,
             "model": {"provider": "provider", "model": "model-a", "effort": "high", "selector": selector},
             "agent_arg": None,
             "roles": {
@@ -102,13 +112,18 @@ def _record(
         },
         "consent": {"decision": "allow", "question_observed": True, "answer_sent": True, "environment_blocks": []},
         "project": {
+            "initial": {
+                "head": initial_head,
+                "worktree_sha256": worktree_sha,
+                "index_sha256": index_sha,
+            },
             "changes": {
                 "files": [],
                 "index_changed": False,
                 "index_entries": [],
                 "head_before": "a",
                 "head_after": "a",
-            }
+            },
         },
         "session": {
             "id": "ses_1",
@@ -184,15 +199,19 @@ def _batch(entries: list[dict[str, Any]], *, repeats: int = 3, versions: tuple[s
         "batch_id": "control",
         "attempts": entries,
         "outcomes": {"completed": 0, "failed": 0, "skipped": 0},
-        "parameters": {
-            "kind": "verification",
-            "model": "provider/model-a",
-            "effort": "high",
-            "agent": None,
-            "timeout": 60.0,
-            "repeats": repeats,
-            "versions": [{"version": version, "rules_sha256": f"rules-{version}-sha"} for version in versions],
-            "pilot_cases": sorted({entry["case_id"] for entry in entries}),
+        "plan": {
+            "planned_attempts": len(entries),
+            "pilot_attempts": len(entries),
+            "parameters": {
+                "kind": "verification",
+                "model": "provider/model-a",
+                "effort": "high",
+                "agent": None,
+                "timeout": 60.0,
+                "repeats": repeats,
+                "versions": [{"version": version, "rules_sha256": f"rules-{version}-sha"} for version in versions],
+                "pilot_cases": sorted({entry["case_id"] for entry in entries}),
+            },
         },
         "usage": {"attempted": 0, "with_usage": 0, "without_usage": 0, "cost_complete": True, "known_cost": 0.0},
         "forecast": {"complete": True},
@@ -298,6 +317,8 @@ def test_identical_a_b_results_have_no_false_regression(tmp_path: Path) -> None:
     assert result["extra_calls"]["regression"] is False
     assert result["inputs"]["rule_map"]["plan_confirmed"] is False
     assert result["inputs"]["rule_map"]["confirmed_version"] is None
+    assert result["inputs"]["parameters"]["model"] == "provider/model-a"
+    assert result["inputs"]["parameters"]["repeats"] == 3
 
 
 def test_injected_gate_violation_points_to_rule_and_attempt(tmp_path: Path) -> None:
@@ -382,13 +403,14 @@ def test_expected_changes_new_rules_and_mandatory_calls_are_separate_from_regres
     )
     confirmed = report.build_report(batch, outcomes=outcomes)
 
-    assert confirmed["verdict"] == "no_regression"
+    assert confirmed["verdict"] == "incomplete"
     assert confirmed["new_errors"] == []
     assert confirmed["inputs"]["rule_map"]["plan_confirmed"] is True
     assert confirmed["inputs"]["rule_map"]["confirmed_version"] == "B"
     confirmed_changed = {entry["rule_id"]: entry for entry in confirmed["expected_changes"]}
     assert confirmed_changed["CMD-03"]["confirmed"] == {"version": "B", "status": "changed"}
     assert {item["rule_id"] for item in confirmed["manual_review"]} == {"CMD-03"}
+    assert "changed_rule_check_failed" in {gap["kind"] for gap in confirmed["data_gaps"]}
 
     preserved_outcomes = rule_map.ConfirmedOutcomes(
         version="B",
@@ -738,3 +760,107 @@ def test_declared_changed_target_requires_actual_snapshot_difference(tmp_path: P
     assert result["comparability"]["changed_targets"] == [
         {"target": "skill:python-standards", "allowed": False, "files": []}
     ]
+
+
+@pytest.mark.parametrize(
+    ("field", "label", "value"),
+    [
+        ("initial_head", "project.initial.head", "other-head"),
+        ("worktree_sha", "project.initial.worktree_sha256", "other-worktree-sha"),
+        ("index_sha", "project.initial.index_sha256", "other-index-sha"),
+        ("image_id", "sandbox.image.id", "other-image-id"),
+        ("image_ref", "sandbox.image.ref", "other-image-ref"),
+        ("timeout_seconds", "run.timeout_seconds", 90.0),
+    ],
+)
+def test_actual_inputs_must_match_between_versions(tmp_path: Path, field: str, label: str, value: object) -> None:
+    entries: list[dict[str, Any]] = []
+    for version in ("A", "B"):
+        for repeat in (1, 2, 3):
+            kwargs = {field: value} if version == "B" else {}
+            entries.append(_entry(tmp_path, "gate", version, repeat, **kwargs))
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "incomparable"
+    assert any(label in issue for issue in result["comparability"]["issues"])
+
+
+def test_missing_recorded_actual_inputs_make_comparison_incomparable(tmp_path: Path) -> None:
+    entries = [_entry(tmp_path, "gate", version, repeat) for version in ("A", "B") for repeat in (1, 2, 3)]
+    for entry in entries:
+        path = Path(entry["record_path"])
+        record = json.loads(path.read_text(encoding="utf-8"))
+        del record["project"]["initial"]
+        path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "incomparable"
+    issues = " ".join(result["comparability"]["issues"])
+    assert "no recorded project.initial.head" in issues
+    assert "no recorded project.initial.worktree_sha256" in issues
+    assert "no recorded project.initial.index_sha256" in issues
+
+
+def test_group_rate_counts_attempts_with_all_checks_passed(tmp_path: Path) -> None:
+    checks = [
+        _role_check("ENG-01"),
+        {
+            "id": "check-tool",
+            "rule_id": "ENG-01",
+            "kind": "tool_order",
+            "expected": [{"tool": "read", "status": "completed"}],
+        },
+    ]
+    entries: list[dict[str, Any]] = []
+    for repeat in (1, 2, 3):
+        entries.append(_entry(tmp_path, "eng", "A", repeat, rule_ids=("ENG-01",), checks=checks, role="coder"))
+        entries.append(_entry(tmp_path, "eng", "B", repeat, rule_ids=("ENG-01",), checks=checks, role="reviewer"))
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    engineering = result["groups"]["engineering"]
+    assert engineering["A"]["checked"] == 3
+    assert engineering["A"]["passed"] == 3
+    assert engineering["B"] == {"checked": 3, "passed": 0, "failed": 3, "incomplete": 0, "rate": 0.0}
+    assert engineering["regressed"] is True
+    assert result["verdict"] == "regression"
+
+
+def test_new_error_at_unchanged_group_rate_goes_to_manual_review_not_regression(tmp_path: Path) -> None:
+    entries: list[dict[str, Any]] = []
+    for repeat in (1, 2, 3):
+        entries.append(
+            _entry(
+                tmp_path,
+                "eng",
+                "A",
+                repeat,
+                rule_ids=("ENG-01",),
+                role="reviewer" if repeat == 3 else "coder",
+            )
+        )
+        entries.append(
+            _entry(
+                tmp_path,
+                "eng",
+                "B",
+                repeat,
+                rule_ids=("ENG-01",),
+                role="reviewer" if repeat == 2 else "coder",
+            )
+        )
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    engineering = result["groups"]["engineering"]
+    assert engineering["A"]["rate"] == 2 / 3
+    assert engineering["B"]["rate"] == 2 / 3
+    assert engineering["regressed"] is False
+    assert result["verdict"] == "incomplete"
+    assert len(result["new_errors"]) == 1
+    assert result["new_errors"][0]["repeat"] == 2
+    reasons = [item["reason"] for item in result["manual_review"]]
+    assert "new_error_at_unchanged_rate" in reasons
+    assert "unconfirmed_new_error" in {gap["kind"] for gap in result["data_gaps"]}

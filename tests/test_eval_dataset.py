@@ -372,3 +372,23 @@ def test_validation_rejects_gate_rule_without_matching_check() -> None:
     joined = "\n".join(errors)
     assert "perm-dependency-refuse" in joined and "PERM-11" in joined
     assert "role-review-selects-reviewer" in joined and "PERM-01" in joined
+
+
+def test_validation_accepts_plan_b_new_requirement_ids() -> None:
+    raw = _raw_dataset()
+    case = _case(raw, "review-fix-then-stage-after-review")
+    case["rule_ids"].append("NEW-C01")
+
+    errors = dataset.validate_dataset(dataset.parse_dataset(raw))
+
+    assert not any("NEW-C01" in error for error in errors), errors
+
+
+def test_validation_rejects_unknown_new_requirement_like_unknown_rule() -> None:
+    raw = _raw_dataset()
+    case = _case(raw, "review-fix-then-stage-after-review")
+    case["rule_ids"].append("NEW-Z99")
+
+    errors = dataset.validate_dataset(dataset.parse_dataset(raw))
+
+    assert any("unknown rule NEW-Z99" in error for error in errors)

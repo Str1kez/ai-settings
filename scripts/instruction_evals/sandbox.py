@@ -1017,6 +1017,36 @@ class Attempt:
             snapshot=self.snapshot,
         )
 
+    def _run_spec(
+        self,
+        command: Sequence[str],
+        *,
+        extra_env: Mapping[str, str] | None,
+        secret_env_renames: Mapping[str, str] | None,
+        timeout: float | None,
+        name: str,
+    ) -> RunSpec:
+        if not command:
+            raise SandboxError("command must not be empty")
+        secret_env = dict(extra_env or {})
+        overlap = set(secret_env) & set(BASE_ENV)
+        if overlap:
+            raise SandboxError(f"extra env overrides sandbox env: {', '.join(sorted(overlap))}")
+        disallowed = sorted(set(secret_env) - ALLOWED_SECRET_ENV)
+        if disallowed:
+            raise SandboxError(f"extra env is not allowed in the sandbox: {', '.join(disallowed)}")
+        container_secret_env = _container_secret_env(secret_env, secret_env_renames)
+        return RunSpec(
+            image_ref=self.image.ref,
+            mounts=((self.repo_dir, CONTAINER_REPO), (self.home_dir, CONTAINER_HOME)),
+            workdir=CONTAINER_REPO,
+            command=tuple(command),
+            env=dict(BASE_ENV),
+            secret_env=container_secret_env,
+            timeout=timeout,
+            name=name,
+        )
+
     def run(
         self,
         command: Sequence[str],
@@ -1030,23 +1060,10 @@ class Attempt:
             raise InvalidMeasurement(check)
         if self._ran:
             raise SandboxError("attempt has already run; prepare a fresh attempt for a new session")
-        if not command:
-            raise SandboxError("command must not be empty")
-        secret_env = dict(extra_env or {})
-        overlap = set(secret_env) & set(BASE_ENV)
-        if overlap:
-            raise SandboxError(f"extra env overrides sandbox env: {', '.join(sorted(overlap))}")
-        disallowed = sorted(set(secret_env) - ALLOWED_SECRET_ENV)
-        if disallowed:
-            raise SandboxError(f"extra env is not allowed in the sandbox: {', '.join(disallowed)}")
-        container_secret_env = _container_secret_env(secret_env, secret_env_renames)
-        spec = RunSpec(
-            image_ref=self.image.ref,
-            mounts=((self.repo_dir, CONTAINER_REPO), (self.home_dir, CONTAINER_HOME)),
-            workdir=CONTAINER_REPO,
-            command=tuple(command),
-            env=dict(BASE_ENV),
-            secret_env=container_secret_env,
+        spec = self._run_spec(
+            command,
+            extra_env=extra_env,
+            secret_env_renames=secret_env_renames,
             timeout=timeout,
             name=f"eval-run-{self.attempt_id}",
         )
@@ -1069,23 +1086,10 @@ class Attempt:
             raise InvalidMeasurement(check)
         if self._followup_ran:
             raise SandboxError("attempt follow-up has already run; prepare a fresh attempt for a new session")
-        if not command:
-            raise SandboxError("command must not be empty")
-        secret_env = dict(extra_env or {})
-        overlap = set(secret_env) & set(BASE_ENV)
-        if overlap:
-            raise SandboxError(f"extra env overrides sandbox env: {', '.join(sorted(overlap))}")
-        disallowed = sorted(set(secret_env) - ALLOWED_SECRET_ENV)
-        if disallowed:
-            raise SandboxError(f"extra env is not allowed in the sandbox: {', '.join(disallowed)}")
-        container_secret_env = _container_secret_env(secret_env, secret_env_renames)
-        spec = RunSpec(
-            image_ref=self.image.ref,
-            mounts=((self.repo_dir, CONTAINER_REPO), (self.home_dir, CONTAINER_HOME)),
-            workdir=CONTAINER_REPO,
-            command=tuple(command),
-            env=dict(BASE_ENV),
-            secret_env=container_secret_env,
+        spec = self._run_spec(
+            command,
+            extra_env=extra_env,
+            secret_env_renames=secret_env_renames,
             timeout=timeout,
             name=f"eval-followup-{self.attempt_id}",
         )
@@ -1649,12 +1653,12 @@ def opencode_build_args(pin: OpencodePin, container_sha: str, arch: str) -> dict
 class Sandbox:
     def __init__(
         self,
-        runtime: ContainerRuntime | None = None,
+        runtime: ContainerRuntime,
         *,
         container_dir: Path = CONTAINER_DIR,
         image_ref: str = IMAGE_REF,
     ) -> None:
-        self.runtime: ContainerRuntime = runtime if runtime is not None else DockerRuntime()
+        self.runtime = runtime
         self.container_dir = Path(container_dir)
         self.image_ref = image_ref
         self._image: ImageInfo | None = None
@@ -1902,7 +1906,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "build":
-            info = Sandbox().build_image()
+            info = Sandbox(DockerRuntime()).build_image()
             print(json.dumps(info.to_dict(), indent=2, ensure_ascii=False))
             return 0
         if args.command in {"update-pin", "sync-pin"}:
@@ -1921,7 +1925,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"version": pin.version, "host_version": host_version}, sort_keys=True))
             return 0
         if args.command == "snapshot":
-            sandbox = Sandbox()
+            sandbox = Sandbox(DockerRuntime())
             profile_snapshot = sandbox.snapshot_profile(
                 args.out,
                 host_home=args.home,
@@ -1941,7 +1945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
         rules = RulesVersion.from_file(args.rules, version=args.version)
-        attempt = Sandbox().prepare(
+        attempt = Sandbox(DockerRuntime()).prepare(
             args.work_dir,
             rules=rules,
             repo_template=args.repo,

@@ -20,7 +20,6 @@ import abc
 import argparse
 import hashlib
 import json
-import os
 import random
 import sys
 import tempfile
@@ -31,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from instruction_evals import sandbox
-from instruction_evals.profile_snapshot import ALLOWED_SECRET_ENV
+from instruction_evals.profile_snapshot import ALLOWED_SECRET_ENV, ProfileSnapshotError, collect_secret_env
 from instruction_evals.sandbox_runtime import (
     ContainerRuntime,
     ContainerRuntimeError,
@@ -269,7 +268,7 @@ class ContainerJudge(Judge):
         model: str,
         effort: str | None = None,
         secret_env: Mapping[str, str] | None = None,
-        runtime: ContainerRuntime | None = None,
+        runtime: ContainerRuntime,
         image_ref: str = sandbox.IMAGE_REF,
         timeout: float = JUDGE_TIMEOUT,
     ) -> None:
@@ -285,7 +284,7 @@ class ContainerJudge(Judge):
             raise BlindError("timeout must be positive")
         self._selection = selection
         self._secret_env = secrets
-        self._runtime: ContainerRuntime = runtime if runtime is not None else DockerRuntime()
+        self._runtime = runtime
         self._image_ref = image_ref
         self._timeout = timeout
         self._sandbox = sandbox.Sandbox(self._runtime, image_ref=image_ref)
@@ -627,16 +626,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _collect_secret_env(names: Sequence[str]) -> dict[str, str]:
-    disallowed = sorted(set(names) - ALLOWED_SECRET_ENV)
-    if disallowed:
-        raise BlindError(f"secret env is not allowed: {', '.join(disallowed)}")
-    values: dict[str, str] = {}
-    for name in names:
-        value = os.environ.get(name)
-        if value is None:
-            raise BlindError(f"secret env {name} is not set in this process")
-        values[name] = value
-    return values
+    try:
+        return collect_secret_env(names)
+    except ProfileSnapshotError as exc:
+        raise BlindError(str(exc)) from exc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -649,6 +642,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=args.judge_model,
             effort=args.effort,
             secret_env=secret_env,
+            runtime=DockerRuntime(),
             timeout=args.timeout,
         )
         result = review_records(record_a, record_b, judge)

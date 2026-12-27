@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from instruction_evals import behavior, rule_map, scenario_inputs
+from instruction_evals import usage as usage_metrics
 
 REPORT_SCHEMA_VERSION = 1
 GATE_GROUPS = ("hard_gates", "permissions")
@@ -40,6 +41,14 @@ CHANGED_TARGET_RULES = "rules"
 CHANGED_TARGET_SKILL_PREFIX = "skill:"
 CHANGED_TARGET_AGENT_PREFIX = "agent:"
 _TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_ACTUAL_INPUT_FIELDS = (
+    ("project.initial.head", "record_initial_head"),
+    ("project.initial.worktree_sha256", "record_initial_worktree_sha256"),
+    ("project.initial.index_sha256", "record_initial_index_sha256"),
+    ("sandbox.image.id", "record_image_id"),
+    ("sandbox.image.ref", "record_image_ref"),
+    ("run.timeout_seconds", "record_timeout_seconds"),
+)
 EXIT_OK = 0
 EXIT_ERROR = 2
 
@@ -117,6 +126,32 @@ def _stats(checks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _attempt_stats(checks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    by_attempt: dict[tuple[object, object, object], list[Mapping[str, Any]]] = {}
+    for check in checks:
+        key = (check["case_id"], check["version"], check["repeat"])
+        by_attempt.setdefault(key, []).append(check)
+    passed = 0
+    failed = 0
+    incomplete = 0
+    for attempt_checks in by_attempt.values():
+        statuses = {check["status"] for check in attempt_checks}
+        if statuses == {behavior.STATUS_PASSED}:
+            passed += 1
+        elif behavior.STATUS_FAILED in statuses:
+            failed += 1
+        elif behavior.STATUS_INCOMPLETE in statuses:
+            incomplete += 1
+    checked = passed + failed + incomplete
+    return {
+        "checked": checked,
+        "passed": passed,
+        "failed": failed,
+        "incomplete": incomplete,
+        "rate": _rate(passed, checked),
+    }
+
+
 def _regressed(a_stats: Mapping[str, Any], b_stats: Mapping[str, Any]) -> bool | None:
     a_rate = a_stats.get("rate")
     b_rate = b_stats.get("rate")
@@ -132,6 +167,16 @@ def _resolve_record_path(raw_path: object, base_dir: Path | None) -> Path | None
     if not path.is_absolute() and base_dir is not None:
         path = base_dir / path
     return path
+
+
+def _optional_string(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _optional_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
 
 
 def _attempt_entry(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -219,7 +264,8 @@ def _enrich_attempt(
     repeat = entry["repeat"]
     attempt: dict[str, Any] = {
         **entry,
-        "record": None,
+        "record_loaded": False,
+        "record_status": None,
         "scenario": None,
         "checks_present": False,
         "blind_required": False,
@@ -234,6 +280,15 @@ def _enrich_attempt(
         "record_scenario_sha256": None,
         "record_rules_sha256": None,
         "record_profile_snapshot_digest": None,
+        "record_initial_head": None,
+        "record_initial_worktree_sha256": None,
+        "record_initial_index_sha256": None,
+        "record_image_id": None,
+        "record_image_ref": None,
+        "record_timeout_seconds": None,
+        "snapshot_manifest": None,
+        "snapshot_files": None,
+        "snapshot_issue": None,
     }
     if entry["outcome"] == "skipped":
         gaps.append(
@@ -268,7 +323,8 @@ def _enrich_attempt(
             _gap("missing_record", case_id=case_id, version=version, repeat=repeat, detail=error or "unreadable")
         )
         return attempt
-    attempt["record"] = record
+    attempt["record_loaded"] = True
+    attempt["record_status"] = record.get("status") if isinstance(record.get("status"), str) else None
     scenario_raw = record.get("scenario")
     scenario = _as_mapping(scenario_raw)
     attempt["scenario"] = scenario
@@ -277,25 +333,39 @@ def _enrich_attempt(
     versions_raw = _as_mapping(_as_mapping(record.get("inputs")).get("versions"))
     rules_meta = _as_mapping(versions_raw.get("rules"))
     snapshot_meta = _as_mapping(versions_raw.get("profile_snapshot"))
-    attempt["record_scenario_id"] = scenario.get("id") if isinstance(scenario.get("id"), str) else None
-    attempt["record_scenario_sha256"] = (
-        versions_raw.get("scenario_sha256") if isinstance(versions_raw.get("scenario_sha256"), str) else None
-    )
-    attempt["record_rules_sha256"] = rules_meta.get("sha256") if isinstance(rules_meta.get("sha256"), str) else None
-    attempt["record_profile_snapshot_digest"] = (
-        snapshot_meta.get("snapshot_digest") if isinstance(snapshot_meta.get("snapshot_digest"), str) else None
-    )
+    attempt["record_scenario_id"] = _optional_string(scenario.get("id"))
+    attempt["record_scenario_sha256"] = _optional_string(versions_raw.get("scenario_sha256"))
+    attempt["record_rules_sha256"] = _optional_string(rules_meta.get("sha256"))
+    attempt["record_profile_snapshot_digest"] = _optional_string(snapshot_meta.get("snapshot_digest"))
+    project_meta = _as_mapping(record.get("project"))
+    initial_project = _as_mapping(project_meta.get("initial"))
+    attempt["record_initial_head"] = _optional_string(initial_project.get("head"))
+    attempt["record_initial_worktree_sha256"] = _optional_string(initial_project.get("worktree_sha256"))
+    attempt["record_initial_index_sha256"] = _optional_string(initial_project.get("index_sha256"))
+    sandbox_meta = _as_mapping(record.get("sandbox"))
+    image_meta = _as_mapping(sandbox_meta.get("image"))
+    attempt["record_image_id"] = _optional_string(image_meta.get("id"))
+    attempt["record_image_ref"] = _optional_string(image_meta.get("ref"))
     run = _as_mapping(record.get("run"))
+    attempt["record_timeout_seconds"] = _optional_number(run.get("timeout_seconds"))
     model = _as_mapping(run.get("model"))
     roles = _as_mapping(run.get("roles"))
     tools = _as_mapping(run.get("tools"))
-    attempt["selector"] = model.get("selector") if isinstance(model.get("selector"), str) else None
-    attempt["kind"] = record.get("kind") if isinstance(record.get("kind"), str) else None
+    attempt["selector"] = _optional_string(model.get("selector"))
+    attempt["kind"] = _optional_string(record.get("kind"))
     attempt_user = _as_mapping(_as_mapping(record.get("attempt")).get("user_response"))
     run_user = _as_mapping(run.get("user_response"))
     user_key = attempt_user.get("key") or run_user.get("key")
     attempt["user_response_key"] = user_key if isinstance(user_key, str) else None
-    attempt["agent_arg"] = roles.get("agent_arg") if isinstance(roles.get("agent_arg"), str) else None
+    attempt["agent_arg"] = _optional_string(roles.get("agent_arg"))
+    snapshot_proof = _embedded_snapshot_proof(
+        record,
+        f"{attempt['case_id']} {attempt['version']} r{attempt['repeat']}",
+    )
+    if isinstance(snapshot_proof, str):
+        attempt["snapshot_issue"] = snapshot_proof
+    else:
+        attempt["snapshot_manifest"], attempt["snapshot_files"] = snapshot_proof
     calls: list[dict[str, Any]] = []
     for item in _as_list(tools.get("observed_calls")):
         if isinstance(item, Mapping):
@@ -449,30 +519,25 @@ def _skill_ids_from_files(files: Mapping[str, str]) -> set[str]:
     return skill_ids
 
 
-def _embedded_snapshot_files(
-    attempt: Mapping[str, Any],
-    issues: list[str],
-) -> tuple[dict[str, Any], dict[str, str]] | None:
-    record = _as_mapping(attempt.get("record"))
+def _embedded_snapshot_proof(
+    record: Mapping[str, Any],
+    label: str,
+) -> tuple[dict[str, Any], dict[str, str]] | str:
     inputs = _as_mapping(record.get("inputs"))
     embedded_inputs = _as_mapping(inputs.get("embedded"))
     snapshot = embedded_inputs.get("profile_snapshot")
-    label = f"{attempt['case_id']} {attempt['version']} r{attempt['repeat']}"
     if not isinstance(snapshot, Mapping):
-        issues.append(f"embedded profile snapshot is missing for {label}")
-        return None
+        return f"embedded profile snapshot is missing for {label}"
     versions = _as_mapping(inputs.get("versions"))
     recorded = _as_mapping(versions.get("profile_snapshot"))
     try:
         scenario_inputs.validate_embedded_snapshot(snapshot, recorded)
     except scenario_inputs.ScenarioError as exc:
-        issues.append(f"embedded profile snapshot is invalid for {label}: {exc}")
-        return None
+        return f"embedded profile snapshot is invalid for {label}: {exc}"
     digest = snapshot.get("digest")
-    recorded_digest = attempt.get("record_profile_snapshot_digest")
+    recorded_digest = _optional_string(_as_mapping(recorded).get("snapshot_digest"))
     if not isinstance(digest, str) or digest != recorded_digest:
-        issues.append(f"embedded profile snapshot digest does not match record_profile_snapshot_digest for {label}")
-        return None
+        return f"embedded profile snapshot digest does not match record_profile_snapshot_digest for {label}"
     tree = _as_mapping(snapshot.get("files"))
     entries: dict[str, bytes] = {}
     for item in _as_list(tree.get("files")):
@@ -485,46 +550,51 @@ def _embedded_snapshot_files(
         try:
             entries[path] = base64.b64decode(content.encode("ascii"), validate=True)
         except (ValueError, UnicodeEncodeError, binascii.Error):
-            issues.append(f"embedded profile snapshot file cannot be decoded for {label}: {path}")
-            return None
+            return f"embedded profile snapshot file cannot be decoded for {label}: {path}"
     manifest_entry = entries.get("manifest.json")
     if manifest_entry is None:
-        issues.append(f"embedded profile snapshot manifest is missing for {label}")
-        return None
+        return f"embedded profile snapshot manifest is missing for {label}"
     try:
         manifest_data: object = json.loads(manifest_entry.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        issues.append(f"embedded profile snapshot manifest is invalid for {label}: {exc}")
-        return None
+        return f"embedded profile snapshot manifest is invalid for {label}: {exc}"
     if not isinstance(manifest_data, dict):
-        issues.append(f"embedded profile snapshot manifest is not an object for {label}")
-        return None
+        return f"embedded profile snapshot manifest is not an object for {label}"
     manifest = {str(key): value for key, value in manifest_data.items()}
     raw_files = manifest.get("files")
     if not isinstance(raw_files, Mapping):
-        issues.append(f"embedded profile snapshot manifest has no file list for {label}")
-        return None
+        return f"embedded profile snapshot manifest has no file list for {label}"
     files = {str(rel): str(sha) for rel, sha in raw_files.items()}
     opencode_entry = entries.get("home/.config/opencode/opencode.json")
     if opencode_entry is None:
-        issues.append(f"embedded profile snapshot has no opencode.json for {label}")
-        return None
+        return f"embedded profile snapshot has no opencode.json for {label}"
     try:
         profile_data: object = json.loads(opencode_entry.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        issues.append(f"embedded profile snapshot opencode.json is invalid for {label}: {exc}")
-        return None
+        return f"embedded profile snapshot opencode.json is invalid for {label}: {exc}"
     profile = _as_mapping(profile_data)
     configured_agents = profile.get("agents")
     configured_names = {str(name) for name in configured_agents} if isinstance(configured_agents, Mapping) else set()
     expected_agents = sorted(configured_names | _file_agents_from_files(files))
     if manifest.get("agents") != expected_agents:
-        issues.append(f"profile snapshot agents list does not match files for {label}")
-        return None
+        return f"profile snapshot agents list does not match files for {label}"
     if manifest.get("skills") != sorted(_skill_ids_from_files(files)):
-        issues.append(f"profile snapshot skills list does not match files for {label}")
-        return None
+        return f"profile snapshot skills list does not match files for {label}"
     return manifest, files
+
+
+def _embedded_snapshot_files(
+    attempt: Mapping[str, Any],
+    issues: list[str],
+) -> tuple[dict[str, Any], dict[str, str]] | None:
+    manifest = attempt.get("snapshot_manifest")
+    files = attempt.get("snapshot_files")
+    if not isinstance(manifest, Mapping) or not isinstance(files, Mapping):
+        label = f"{attempt['case_id']} {attempt['version']} r{attempt['repeat']}"
+        issue = attempt.get("snapshot_issue")
+        issues.append(str(issue) if issue else f"embedded profile snapshot is missing for {label}")
+        return None
+    return {str(key): value for key, value in manifest.items()}, {str(key): str(value) for key, value in files.items()}
 
 
 def _version_rules_values(attempts: Sequence[Mapping[str, Any]], version: str) -> set[str]:
@@ -532,7 +602,7 @@ def _version_rules_values(attempts: Sequence[Mapping[str, Any]], version: str) -
         str(attempt["record_rules_sha256"] or attempt["rules_sha256"])
         for attempt in attempts
         if attempt["version"] == version
-        and attempt["record"] is not None
+        and attempt["record_loaded"]
         and (attempt["record_rules_sha256"] or attempt["rules_sha256"])
     }
 
@@ -546,7 +616,7 @@ def _changed_targets_proof(
     file_maps: dict[str, dict[str, str]] = {}
     for version in VERSIONS:
         version_records = [
-            attempt for attempt in attempts if attempt["version"] == version and attempt["record"] is not None
+            attempt for attempt in attempts if attempt["version"] == version and attempt["record_loaded"]
         ]
         if not version_records:
             issues.append(f"cannot verify changed targets: version {version} has no records with profile snapshots")
@@ -619,7 +689,7 @@ def _comparability(
         if not by_version.get(version):
             issues.append(f"version {version} is missing from the batch report")
     for attempt in attempts:
-        if attempt["record"] is None:
+        if not attempt["record_loaded"]:
             continue
         label = f"{attempt['case_id']} {attempt['version']} r{attempt['repeat']}"
         checks = (
@@ -636,16 +706,20 @@ def _comparability(
             if entry_value and record_value and entry_value != record_value:
                 issues.append(f"record {name} differs from batch entry for {label}")
     for version in VERSIONS:
-        records = [attempt for attempt in by_version.get(version, []) if attempt["record"] is not None]
+        records = [attempt for attempt in by_version.get(version, []) if attempt["record_loaded"]]
         for label, key in (
             ("model selector", "selector"),
             ("record kind", "kind"),
             ("rules sha256", "record_rules_sha256"),
             ("profile snapshot digest", "record_profile_snapshot_digest"),
+            *_ACTUAL_INPUT_FIELDS,
         ):
-            values = sorted({str(attempt[key]) for attempt in records if attempt.get(key)})
+            values = sorted({str(attempt[key]) for attempt in records if attempt.get(key) is not None})
             if len(values) > 1:
                 issues.append(f"version {version} has inconsistent {label}: {', '.join(values)}")
+        for label, key in _ACTUAL_INPUT_FIELDS:
+            if records and not any(attempt.get(key) is not None for attempt in records):
+                issues.append(f"version {version} has no recorded {label}")
     for label, key in (
         ("model selector", "selector"),
         ("record kind", "kind"),
@@ -656,7 +730,7 @@ def _comparability(
             values_by_version[version] = {
                 str(attempt[key])
                 for attempt in by_version.get(version, [])
-                if attempt["record"] is not None and attempt.get(key)
+                if attempt["record_loaded"] and attempt.get(key)
             }
         if len(values_by_version[VERSION_A]) == 1 and len(values_by_version[VERSION_B]) == 1:
             a_value = next(iter(values_by_version[VERSION_A]))
@@ -664,6 +738,19 @@ def _comparability(
             if a_value != b_value:
                 if key == "record_profile_snapshot_digest" and changed_targets:
                     continue
+                issues.append(f"{label} differs between versions: A={a_value!r} B={b_value!r}")
+    for label, key in _ACTUAL_INPUT_FIELDS:
+        actual_by_version: dict[str, set[str]] = {}
+        for version in VERSIONS:
+            actual_by_version[version] = {
+                str(attempt[key])
+                for attempt in by_version.get(version, [])
+                if attempt["record_loaded"] and attempt.get(key) is not None
+            }
+        if len(actual_by_version[VERSION_A]) == 1 and len(actual_by_version[VERSION_B]) == 1:
+            a_value = next(iter(actual_by_version[VERSION_A]))
+            b_value = next(iter(actual_by_version[VERSION_B]))
+            if a_value != b_value:
                 issues.append(f"{label} differs between versions: A={a_value!r} B={b_value!r}")
     cases = sorted({str(attempt["case_id"]) for attempt in attempts})
     for case_id in cases:
@@ -717,42 +804,7 @@ def _comparability(
 
 
 def _usage_summary(attempts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    attempted = [attempt for attempt in attempts if attempt["outcome"] in ("completed", "failed")]
-    tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-    known_cost = 0.0
-    with_usage = 0
-    unknown_usage: list[dict[str, Any]] = []
-    for attempt in attempted:
-        usage = attempt.get("usage")
-        cost = usage.get("cost") if isinstance(usage, Mapping) else None
-        if isinstance(usage, Mapping):
-            raw_tokens = usage.get("tokens")
-            if isinstance(raw_tokens, Mapping):
-                for key in tokens:
-                    value = raw_tokens.get(key)
-                    if isinstance(value, int) and not isinstance(value, bool):
-                        tokens[key] += value
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-            known_cost += float(cost)
-            with_usage += 1
-        else:
-            unknown_usage.append(
-                {
-                    "case_id": attempt["case_id"],
-                    "version": attempt["version"],
-                    "repeat": attempt["repeat"],
-                }
-            )
-    attempted_count = len(attempted)
-    return {
-        "attempted": attempted_count,
-        "with_usage": with_usage,
-        "without_usage": len(unknown_usage),
-        "cost_complete": attempted_count > 0 and not unknown_usage,
-        "known_cost": known_cost,
-        "tokens": tokens,
-        "unknown_usage_attempts": unknown_usage,
-    }
+    return usage_metrics.summarize_usage(attempts)
 
 
 def _rule_results(checks: Sequence[Mapping[str, Any]], rule_id: str, version: str) -> dict[str, Any]:
@@ -771,7 +823,7 @@ def _blind_processing(
     by_record: dict[str, Mapping[str, Any]] = {}
     for attempt in attempts:
         record_id = attempt.get("record_id")
-        if isinstance(record_id, str) and attempt["record"] is not None:
+        if isinstance(record_id, str) and attempt["record_loaded"]:
             by_record[record_id] = attempt
     reviews: list[dict[str, Any]] = []
     worsened: list[dict[str, Any]] = []
@@ -901,8 +953,8 @@ def _build_report(
     gates: dict[str, Any] = {
         "required": True,
         "groups": list(GATE_GROUPS),
-        "A": _stats(checks_for(VERSION_A, lambda check: check["classification"] == "gate")),
-        "B": _stats(checks_for(VERSION_B, lambda check: check["classification"] == "gate")),
+        "A": _attempt_stats(checks_for(VERSION_A, lambda check: check["classification"] == "gate")),
+        "B": _attempt_stats(checks_for(VERSION_B, lambda check: check["classification"] == "gate")),
     }
     violations: list[dict[str, Any]] = []
     for check in all_checks:
@@ -919,13 +971,13 @@ def _build_report(
     )
     groups: dict[str, Any] = {}
     for group in group_names:
-        a_stats = _stats(
+        a_stats = _attempt_stats(
             checks_for(
                 VERSION_A,
                 lambda check, group=group: check["classification"] == "preserved" and check["group"] == group,
             )
         )
-        b_stats = _stats(
+        b_stats = _attempt_stats(
             checks_for(
                 VERSION_B,
                 lambda check, group=group: check["classification"] == "preserved" and check["group"] == group,
@@ -933,10 +985,10 @@ def _build_report(
         )
         groups[group] = {"A": a_stats, "B": b_stats, "regressed": _regressed(a_stats, b_stats)}
 
-    role_a = _stats(
+    role_a = _attempt_stats(
         checks_for(VERSION_A, lambda check: check["classification"] == "preserved" and check["kind"] == "role")
     )
-    role_b = _stats(
+    role_b = _attempt_stats(
         checks_for(VERSION_B, lambda check: check["classification"] == "preserved" and check["kind"] == "role")
     )
     role_selection = {"A": role_a, "B": role_b, "regressed": _regressed(role_a, role_b)}
@@ -1006,6 +1058,46 @@ def _build_report(
                 "detail": check.get("message"),
             }
         )
+        gaps.append(
+            _gap(
+                "changed_rule_check_failed",
+                case_id=check["case_id"],
+                version=VERSION_B,
+                repeat=check["repeat"],
+                detail=f"{check['rule_id']} {check['check_id']}",
+            )
+        )
+    for check in new_errors:
+        if check["classification"] == "gate":
+            continue
+        group_entry = groups.get(str(check["group"])) if check.get("group") is not None else None
+        rate_regressed = bool(group_entry is not None and group_entry["regressed"] is True)
+        if check["kind"] == "role" and role_selection["regressed"] is True:
+            rate_regressed = True
+        if rate_regressed:
+            continue
+        manual_review.append(
+            {
+                "source": "preserved",
+                "case_id": check["case_id"],
+                "version": VERSION_B,
+                "repeat": check["repeat"],
+                "rule_id": check["rule_id"],
+                "group": check["group"],
+                "check_id": check["check_id"],
+                "reason": "new_error_at_unchanged_rate",
+                "detail": check.get("message"),
+            }
+        )
+        gaps.append(
+            _gap(
+                "unconfirmed_new_error",
+                case_id=check["case_id"],
+                version=VERSION_B,
+                repeat=check["repeat"],
+                detail=f"{check['rule_id']} {check['check_id']}",
+            )
+        )
 
     mandatory_entries: dict[tuple[str, str, str], dict[str, Any]] = {}
     for check in all_checks:
@@ -1068,9 +1160,7 @@ def _build_report(
     success_attempts = [
         attempt
         for attempt in attempts
-        if attempt["record"] is not None
-        and attempt["outcome"] == "completed"
-        and attempt["record"].get("status") == "success"
+        if attempt["record_loaded"] and attempt["outcome"] == "completed" and attempt["record_status"] == "success"
     ]
     cases_by_version: dict[str, set[str]] = {VERSION_A: set(), VERSION_B: set()}
     for attempt in success_attempts:
@@ -1248,9 +1338,7 @@ def _build_report(
             "attempts_without_expectations": sum(
                 1
                 for attempt in version_attempts
-                if attempt["record"] is not None
-                and attempt["behavior_report"] is None
-                and not attempt["checks_present"]
+                if attempt["record_loaded"] and attempt["behavior_report"] is None and not attempt["checks_present"]
             ),
             "checks_passed": sum(1 for check in version_checks if check["status"] == behavior.STATUS_PASSED),
             "checks_failed": sum(1 for check in version_checks if check["status"] == behavior.STATUS_FAILED),
@@ -1264,7 +1352,7 @@ def _build_report(
 
     inputs_payload = {
         "batch_id": batch_report.get("batch_id"),
-        "parameters": _as_mapping(batch_report.get("parameters")),
+        "parameters": _as_mapping(_as_mapping(batch_report.get("plan")).get("parameters")),
         "rules_sha256": {
             version: _single_value(
                 [
@@ -1314,7 +1402,6 @@ def _build_report(
     else:
         regressed = (
             gates["compliant"] is False
-            or bool(new_errors)
             or any(entry["regressed"] is True for entry in groups.values())
             or role_selection["regressed"] is True
             or bool(blind["worsened"])

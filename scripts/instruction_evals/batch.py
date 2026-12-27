@@ -27,8 +27,14 @@ from pathlib import Path
 from typing import Any
 
 from instruction_evals import sandbox, scenario
-from instruction_evals.profile_snapshot import ALLOWED_SECRET_ENV, canonical_json_sha256
-from instruction_evals.sandbox_runtime import ContainerRuntime
+from instruction_evals import usage as usage_metrics
+from instruction_evals.profile_snapshot import (
+    ALLOWED_SECRET_ENV,
+    ProfileSnapshotError,
+    canonical_json_sha256,
+    collect_secret_env,
+)
+from instruction_evals.sandbox_runtime import ContainerRuntime, DockerRuntime
 
 BATCH_SCHEMA_VERSION = 1
 BATCH_REPORT_SCHEMA_VERSION = 1
@@ -96,6 +102,15 @@ _JOIN_PARAMETER_KEYS = (
     "repeats",
     "versions",
     "profile_snapshot",
+    "secret_env_names",
+)
+_BASELINE_PARAMETER_KEYS = (
+    "kind",
+    "model",
+    "effort",
+    "agent",
+    "timeout",
+    "repeats",
     "secret_env_names",
 )
 
@@ -309,6 +324,24 @@ def _load_baseline(config: BatchConfig, path: Path) -> _Baseline:
     raw_attempts = report.get("attempts")
     if not isinstance(raw_attempts, list):
         raise BatchError("baseline report attempts must be a list")
+    plan = _require_mapping(report.get("plan"), "baseline report plan")
+    parameters = _require_mapping(plan.get("parameters"), "baseline report plan parameters")
+    expected_parameters: dict[str, object] = {
+        "kind": config.kind,
+        "model": config.model,
+        "effort": config.effort,
+        "agent": config.agent,
+        "timeout": config.timeout,
+        "repeats": config.repeats,
+        "secret_env_names": list(config.secret_env),
+    }
+    for parameter_key in _BASELINE_PARAMETER_KEYS:
+        if parameters.get(parameter_key) != expected_parameters[parameter_key]:
+            raise BatchError(
+                "baseline report plan parameters differ for "
+                f"{parameter_key}: baseline={parameters.get(parameter_key)!r} "
+                f"config={expected_parameters[parameter_key]!r}"
+            )
     rules_by_version = {entry.version: entry for entry in config.versions}
     if "B" not in rules_by_version:
         raise BatchError("baseline report requires rules versions A and B")
@@ -417,16 +450,10 @@ def plan_batch(config: BatchConfig, *, baseline_report: Path | None = None) -> d
 
 
 def _collect_extra_env(names: Sequence[str]) -> dict[str, str]:
-    disallowed = sorted(set(names) - ALLOWED_SECRET_ENV)
-    if disallowed:
-        raise BatchError(f"secret env is not allowed: {', '.join(disallowed)}")
-    values: dict[str, str] = {}
-    for name in names:
-        value = os.environ.get(name)
-        if value is None:
-            raise BatchError(f"secret env {name} is not set in this process")
-        values[name] = value
-    return values
+    try:
+        return collect_secret_env(names)
+    except ProfileSnapshotError as exc:
+        raise BatchError(str(exc)) from exc
 
 
 def _usage_summary(
@@ -434,43 +461,11 @@ def _usage_summary(
     *,
     full_attempts: int,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    attempted = [entry for entry in attempts if entry.get("outcome") in ("completed", "failed")]
-    tokens = {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
-    known_cost = 0.0
-    with_usage = 0
-    unknown_usage: list[dict[str, object]] = []
-    for entry in attempted:
-        usage = entry.get("usage")
-        cost = usage.get("cost") if isinstance(usage, dict) else None
-        if isinstance(usage, dict):
-            raw_tokens = usage.get("tokens")
-            if isinstance(raw_tokens, dict):
-                for key in tokens:
-                    value = raw_tokens.get(key)
-                    if isinstance(value, int) and not isinstance(value, bool):
-                        tokens[key] += value
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-            known_cost += float(cost)
-            with_usage += 1
-        else:
-            unknown_usage.append(
-                {
-                    "case_id": entry.get("case_id"),
-                    "version": entry.get("version"),
-                    "repeat": entry.get("repeat"),
-                }
-            )
-    attempted_count = len(attempted)
-    cost_complete = attempted_count > 0 and not unknown_usage
-    usage_payload: dict[str, Any] = {
-        "attempted": attempted_count,
-        "with_usage": with_usage,
-        "without_usage": len(unknown_usage),
-        "cost_complete": cost_complete,
-        "known_cost": known_cost,
-        "tokens": tokens,
-        "unknown_usage_attempts": unknown_usage,
-    }
+    usage_payload = usage_metrics.summarize_usage(attempts)
+    cost_complete = bool(usage_payload["cost_complete"])
+    attempted_count = int(usage_payload["attempted"])
+    known_cost = float(usage_payload["known_cost"])
+    with_usage = int(usage_payload["with_usage"])
     assumptions = list(_FORECAST_ASSUMPTIONS)
     if not cost_complete:
         assumptions.append(_UNKNOWN_USAGE_ASSUMPTION)
@@ -735,7 +730,7 @@ def run_pilot(
     config: BatchConfig,
     *,
     report_out: Path,
-    runtime: ContainerRuntime | None = None,
+    runtime: ContainerRuntime,
     baseline_report: Path | None = None,
 ) -> dict[str, Any]:
     try:
@@ -880,7 +875,7 @@ def repeat_attempt(
     work_dir: Path,
     records_dir: Path,
     timeout: float | None = None,
-    runtime: ContainerRuntime | None = None,
+    runtime: ContainerRuntime,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
     if report.get("schema_version") != BATCH_REPORT_SCHEMA_VERSION:
@@ -961,7 +956,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "run":
             config = load_batch_config(args.config)
-            report = run_pilot(config, report_out=args.report_out, baseline_report=args.baseline_report)
+            report = run_pilot(
+                config,
+                report_out=args.report_out,
+                runtime=DockerRuntime(),
+                baseline_report=args.baseline_report,
+            )
             outcomes = report.get("outcomes")
             failed = outcomes.get("failed") if isinstance(outcomes, dict) else 1
             summary = {
@@ -987,6 +987,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             work_dir=args.work_dir,
             records_dir=args.records_dir,
             timeout=args.timeout,
+            runtime=DockerRuntime(),
             base_dir=Path(args.report).resolve().parent,
         )
         record_id = str(record.get("record_id"))

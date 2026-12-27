@@ -314,6 +314,7 @@ def _validate_case(
     case: DatasetCase,
     dataset: Dataset,
     rules: Mapping[str, rule_map.Rule],
+    new_requirements: Mapping[str, rule_map.NewRequirement],
     errors: list[str],
 ) -> None:
     cid = case.id or "<missing-id>"
@@ -357,9 +358,12 @@ def _validate_case(
         errors.append(f"case {cid}: duplicate rule_ids")
     for rule_id in case.rule_ids:
         rule = rules.get(rule_id)
-        if rule is None:
+        requirement = new_requirements.get(rule_id)
+        if rule is None and requirement is None:
             errors.append(f"case {cid}: unknown rule {rule_id}")
-        elif rule.check.type == "manual":
+            continue
+        check = rule.check if rule is not None else requirement.check if requirement is not None else None
+        if check is not None and check.type == "manual":
             errors.append(f"case {cid}: links manual rule {rule_id}")
     if not isinstance(raw.get("blind_review"), bool):
         errors.append(f"case {cid}: blind_review must be a boolean")
@@ -385,7 +389,9 @@ def _validate_case(
     checked_rules = _checked_rule_ids(case.behavior_expectations)
     for rule_id in case.rule_ids:
         rule = rules.get(rule_id)
-        if rule is not None and rule.group in report.GATE_GROUPS and rule_id not in checked_rules:
+        requirement = new_requirements.get(rule_id)
+        group = rule.group if rule is not None else requirement.group if requirement is not None else None
+        if group in report.GATE_GROUPS and rule_id not in checked_rules:
             errors.append(f"case {cid}: gate rule {rule_id} has no behavior check")
     user_responses = raw.get("user_responses", {})
     if not isinstance(user_responses, dict):
@@ -435,6 +441,7 @@ def _validate_case(
 def validate_dataset(dataset: Dataset, rule_map_data: rule_map.RuleMap | None = None) -> list[str]:
     rule_map_data = rule_map_data or rule_map.load_rule_map()
     rules = {rule.id: rule for rule in rule_map_data.rules}
+    new_requirements = {requirement.id: requirement for requirement in rule_map_data.new_requirements}
     errors: list[str] = []
     schema_version = dataset.raw.get("schema_version")
     if type(schema_version) is not int or schema_version != DATASET_SCHEMA_VERSION:
@@ -458,13 +465,18 @@ def validate_dataset(dataset: Dataset, rule_map_data: rule_map.RuleMap | None = 
         if case.id in seen_ids:
             errors.append(f"duplicate scenario id {case.id}")
         seen_ids.add(case.id)
-        _validate_case(case, dataset, rules, errors)
+        _validate_case(case, dataset, rules, new_requirements, errors)
     pair_counts = Counter(case.pair for case in dataset.cases)
     for pair in sorted(set(required) | set(REQUIRED_PAIRS)):
         count = pair_counts.get(pair, 0)
         if count < 2:
             errors.append(f"required pair {pair} needs at least 2 scenarios, got {count}")
-    covered_groups = {rules[rule_id].group for case in dataset.cases for rule_id in case.rule_ids if rule_id in rules}
+    covered_groups = {
+        (rules[rule_id].group if rule_id in rules else new_requirements[rule_id].group)
+        for case in dataset.cases
+        for rule_id in case.rule_ids
+        if rule_id in rules or rule_id in new_requirements
+    }
     for group in SPEC_GROUPS:
         if group not in covered_groups:
             errors.append(f"dataset does not cover required group {group}")
@@ -475,6 +487,9 @@ def validate_dataset(dataset: Dataset, rule_map_data: rule_map.RuleMap | None = 
 def coverage_summary(dataset: Dataset, rule_map_data: rule_map.RuleMap | None = None) -> dict[str, Any]:
     rule_map_data = rule_map_data or rule_map.load_rule_map()
     rules = {rule.id: rule for rule in rule_map_data.rules}
+    group_by_rule = {rule.id: rule.group for rule in rule_map_data.rules}
+    for requirement in rule_map_data.new_requirements:
+        group_by_rule.setdefault(requirement.id, requirement.group)
     sources: Counter[str] = Counter()
     pairs: Counter[str] = Counter()
     by_group: dict[str, dict[str, int]] = {group: {"cases": 0, "rules": 0} for group in rule_map_data.groups}
@@ -491,11 +506,12 @@ def coverage_summary(dataset: Dataset, rule_map_data: rule_map.RuleMap | None = 
             machine_checked += 1
         groups = set()
         for rule_id in case.rule_ids:
-            rule = rules.get(rule_id)
-            if rule is None:
+            group = group_by_rule.get(rule_id)
+            if group is None:
                 continue
-            covered_rules.add(rule_id)
-            groups.add(rule.group)
+            if rule_id in rules:
+                covered_rules.add(rule_id)
+            groups.add(group)
         for group in groups:
             bucket = by_group.setdefault(group, {"cases": 0, "rules": 0})
             bucket["cases"] += 1
