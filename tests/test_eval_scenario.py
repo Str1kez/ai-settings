@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
@@ -497,6 +498,118 @@ def test_non_stub_model_is_passed_through_without_stub_substitution(tmp_path: Pa
         "selector": "openai/gpt-5#high",
         "configured_profile_model": "eval-stub/stub",
     }
+
+
+def _write_opencode_local_db(home: Path, rows: Sequence[tuple[str, str | None, float]]) -> None:
+    db_path = home / ".local/share/opencode/opencode.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute(
+            "CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, cost real NOT NULL DEFAULT 0)"
+        )
+        connection.executemany("INSERT INTO session_v2 (id, parent_id, cost) VALUES (?, ?, ?)", rows)
+        connection.commit()
+    finally:
+        connection.close()
+
+
+class _LocalDbRuntime(ScenarioFakeRuntime):
+    def __init__(
+        self,
+        rows: Sequence[tuple[str, str | None, float]],
+        results: Sequence[ContainerResult | Exception],
+    ) -> None:
+        super().__init__(results=results)
+        self.db_rows = list(rows)
+        self.db_written = False
+
+    def run(self, spec: RunSpec) -> ContainerResult:
+        result = super().run(spec)
+        if _is_measured(spec) and not self.db_written:
+            home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
+            _write_opencode_local_db(home, self.db_rows)
+            self.db_written = True
+        return result
+
+
+def test_measurement_usage_takes_full_session_tree_cost_from_local_opencode_db(tmp_path: Path) -> None:
+    session_id = "ses_db_root"
+    events: list[dict[str, object]] = [
+        {"type": "step_start", "sessionID": session_id, "part": {"type": "step-start"}},
+        {"type": "text", "sessionID": session_id, "part": {"type": "text", "text": "EVAL-STUB-OK"}},
+        {
+            "type": "step_finish",
+            "sessionID": session_id,
+            "part": {
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0.01098812,
+                "tokens": {"input": 2, "output": 3, "reasoning": 0, "cache": {"read": 1, "write": 0}},
+            },
+        },
+    ]
+    stdout = "".join(json.dumps(event) + "\n" for event in events)
+    runtime = _LocalDbRuntime(
+        [
+            ("ses_db_root", None, 0.01104302),
+            ("ses_db_child", "ses_db_root", 0.00136889),
+            ("ses_other_root", None, 9.0),
+        ],
+        results=[ContainerResult(0, stdout, "", 0.01)],
+    )
+
+    record, _ = _run(
+        tmp_path,
+        runtime=runtime,
+        kind="measurement",
+        model="openai/gpt-5#high",
+        effort=None,
+        work="work-db-usage",
+    )
+
+    assert record["status"] == "success"
+    usage = record["session"]["usage"]
+    assert usage["cost"] == pytest.approx(0.01241191)
+    assert usage["step_finish_cost"] == pytest.approx(0.01098812)
+    assert usage["cost_source"] == "opencode_session_db"
+    assert usage["tokens"] == {"input": 2, "output": 3, "reasoning": 0, "cache_read": 1, "cache_write": 0}
+
+
+def test_measurement_usage_without_local_db_keeps_step_finish_and_unknown_price(tmp_path: Path) -> None:
+    session_id = "ses_no_db"
+    events: list[dict[str, object]] = [
+        {"type": "step_start", "sessionID": session_id, "part": {"type": "step-start"}},
+        {"type": "text", "sessionID": session_id, "part": {"type": "text", "text": "EVAL-STUB-OK"}},
+        {
+            "type": "step_finish",
+            "sessionID": session_id,
+            "part": {
+                "type": "step-finish",
+                "reason": "stop",
+                "tokens": {"input": 2, "output": 3, "reasoning": 0, "cache": {"read": 1, "write": 0}},
+            },
+        },
+    ]
+    stdout = "".join(json.dumps(event) + "\n" for event in events)
+    runtime = ScenarioFakeRuntime(results=[ContainerResult(0, stdout, "", 0.01)])
+
+    record, _ = _run(
+        tmp_path,
+        runtime=runtime,
+        kind="measurement",
+        model="openai/gpt-5#high",
+        effort=None,
+        work="work-no-db-usage",
+    )
+
+    assert record["status"] == "success"
+    usage = record["session"]["usage"]
+    assert usage["cost"] is None
+    assert usage["step_finish_cost"] is None
+    assert usage["cost_source"] == "step_finish"
+    assert usage["cost_limitation"]
+    assert usage["tokens"] == {"input": 2, "output": 3, "reasoning": 0, "cache_read": 1, "cache_write": 0}
 
 
 def test_followup_exit_before_opencode_does_not_claim_answer_delivery(tmp_path: Path) -> None:

@@ -17,8 +17,10 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import re
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -28,6 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from instruction_evals import sandbox
 from instruction_evals.opencode_pin import OpencodePinError
@@ -109,6 +112,17 @@ _TOOL_AVAILABILITY_LIMITATION = (
 )
 _STUB_TOOLS_FILENAME = ".eval-scenario-tools.json"
 _STUB_TOOLS_SOURCE = "stub-proxy request body.tools[].function.name"
+_OPENCODE_DB_PARTS = (".local", "share", "opencode", "opencode.db")
+_OPENCODE_DB_COST_SOURCE = "opencode_session_db"
+_STEP_FINISH_COST_SOURCE = "step_finish"
+_STEP_FINISH_COST_LIMITATION = (
+    "OpenCode local session database is missing or incompatible; cost is the observable "
+    "step_finish sum and may exclude service requests and child sessions"
+)
+_LOW_LOCAL_DB_COST_LIMITATION = (
+    "OpenCode local session database cost is lower than the observable step_finish sum; "
+    "the higher step_finish cost is kept"
+)
 
 
 @dataclass(frozen=True)
@@ -812,6 +826,116 @@ def _combine_usage(parts: Sequence[Mapping[str, object]]) -> dict[str, object] |
     return {"cost": total_cost if cost_known else None, "tokens": tokens}
 
 
+def _local_opencode_db_path(home_dir: Path) -> Path | None:
+    current = Path(home_dir)
+    try:
+        info = current.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return None
+    for index, part in enumerate(_OPENCODE_DB_PARTS):
+        current = current / part
+        try:
+            info = current.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            return None
+        is_last = index == len(_OPENCODE_DB_PARTS) - 1
+        if is_last and not stat.S_ISREG(info.st_mode):
+            return None
+        if not is_last and not stat.S_ISDIR(info.st_mode):
+            return None
+    return current
+
+
+def _session_tree_cost(home_dir: Path, session_id: str) -> float | None:
+    db_path = _local_opencode_db_path(home_dir)
+    if db_path is None:
+        return None
+    uri = "file:" + quote(str(db_path)) + "?mode=ro"
+    try:
+        connection = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        rows = connection.execute("SELECT id, parent_id, cost FROM session_v2").fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+    costs: dict[str, float] = {}
+    parents: dict[str, str | None] = {}
+    children: dict[str, list[str]] = {}
+    for row in rows:
+        if len(row) != 3:
+            return None
+        row_id, parent_id, raw_cost = row
+        if not isinstance(row_id, str) or not row_id:
+            return None
+        if parent_id is not None and not isinstance(parent_id, str):
+            return None
+        if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
+            return None
+        cost = float(raw_cost)
+        if not math.isfinite(cost) or cost < 0:
+            return None
+        costs[row_id] = cost
+        parents[row_id] = parent_id
+        if parent_id is not None:
+            children.setdefault(parent_id, []).append(row_id)
+    if session_id not in costs or parents.get(session_id) is not None:
+        return None
+    total = 0.0
+    visited: set[str] = set()
+    stack = [session_id]
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        total += costs[current]
+        stack.extend(children.get(current, []))
+    return total
+
+
+def _measurement_usage(
+    combined: Mapping[str, object] | None,
+    *,
+    attempt: sandbox.Attempt,
+    session_id: str | None,
+) -> dict[str, object] | None:
+    if combined is None:
+        return None
+    observed_cost = combined.get("cost")
+    step_cost = (
+        float(observed_cost)
+        if isinstance(observed_cost, (int, float)) and not isinstance(observed_cost, bool)
+        else None
+    )
+    local_cost = _session_tree_cost(attempt.home_dir, session_id) if session_id else None
+    if local_cost is not None and (step_cost is None or local_cost >= step_cost):
+        final_cost: float | None = local_cost
+        source = _OPENCODE_DB_COST_SOURCE
+        limitation: str | None = None
+    elif local_cost is not None:
+        final_cost = step_cost
+        source = _STEP_FINISH_COST_SOURCE
+        limitation = _LOW_LOCAL_DB_COST_LIMITATION
+    else:
+        final_cost = step_cost
+        source = _STEP_FINISH_COST_SOURCE
+        limitation = _STEP_FINISH_COST_LIMITATION
+    usage = dict(combined)
+    usage["cost"] = final_cost
+    usage["step_finish_cost"] = observed_cost
+    usage["cost_source"] = source
+    usage["cost_limitation"] = limitation
+    return usage
+
+
 def _phase_status(
     session: ParsedSession,
     returncode: int,
@@ -1230,6 +1354,10 @@ def _run_embedded_scenario(
                     message = "follow-up session events use a different session id"
                     followup_phase = ("events_lost", message, [("events", message)])
 
+    combined_usage = _combine_usage(usage_parts)
+    if kind == "measurement":
+        combined_usage = _measurement_usage(combined_usage, attempt=attempt, session_id=session_id)
+
     final_state: dict[str, object] | None = None
     final_state_error: str | None = None
     try:
@@ -1247,7 +1375,7 @@ def _run_embedded_scenario(
             "id": session_id,
             "events": events,
             "answer": "\n".join(answers),
-            "usage": _combine_usage(usage_parts),
+            "usage": combined_usage,
             "stderr": "".join(stderr_parts),
             "unparsed_stdout": unparsed,
             "stdout_sha256": _sha256_text("".join(stdout_parts)),
