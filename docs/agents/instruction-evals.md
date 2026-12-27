@@ -8,6 +8,14 @@ it and other projects do not load it.
 
 ## Required local check
 
+Right after the edit, before any heavy check, run
+`python3 scripts/instruction_evals/affected.py --base <base-ref>` as a
+standalone command from the repository root (`HEAD` when only the current
+uncommitted edit is checked); no command chains, `pwd`, `echo` or redirects.
+A refusal for another command does not prove the selector is unavailable; do
+not bypass a direct prohibition, and if this check itself is blocked, record
+that explicitly and stop before merge.
+
 Run the full reproducible recipe for instruction, skill and agent changes in
 [`scripts/instruction_evals/REPORT.md`](../../scripts/instruction_evals/REPORT.md)
 (section «Локальная проверка изменений трёх типов»). It builds safe snapshots A
@@ -21,7 +29,9 @@ calls. The mandatory conditions are:
   target to `scripts/instruction_evals/data/scenarios/`, run
   `PYTHONPATH=scripts .venv/bin/python -m instruction_evals.dataset validate`,
   and rerun. Never skip a change because coverage is absent, and materialize
-  only the selected scenarios.
+  only the selected scenarios. Bind an existing scenario only when it actually
+  checks the changed behavior; otherwise extend its expectations or add a
+  scenario.
 - Use the real `opencode --version` through `check-pin` and `snapshot` as the
   recipe does; a version mismatch or missing CLI stops the check. Do not pass
   a stub or fake binary in its place.
