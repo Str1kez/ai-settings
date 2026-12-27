@@ -76,6 +76,7 @@ BASE_ENV = {
     "HOME": CONTAINER_HOME,
     "OPENCODE_DISABLE_AUTOUPDATE": "1",
 }
+_NATIVE_SECRET_ENV = frozenset({"OPENCODE_API_KEY"})
 
 PROBE_COMMAND = "eval-load-probe"
 PROFILE_PROBE_COMMAND = "eval-profile-probe"
@@ -927,6 +928,25 @@ def _example_task_result(prompt: str, result: ContainerResult | None) -> dict[st
     }
 
 
+def _container_secret_env(
+    secret_env: Mapping[str, str],
+    secret_env_renames: Mapping[str, str] | None,
+) -> dict[str, str]:
+    renames = dict(secret_env_renames or {})
+    if not renames:
+        return dict(secret_env)
+    for source, target in renames.items():
+        if source not in secret_env:
+            raise SandboxError(f"secret env rename source is not provided: {source}")
+        if target not in _NATIVE_SECRET_ENV:
+            raise SandboxError(f"secret env rename target is not allowed: {target}")
+    if len(set(renames.values())) != len(renames):
+        raise SandboxError("secret env rename targets must be unique")
+    if any(target in BASE_ENV or target in secret_env for target in renames.values()):
+        raise SandboxError("secret env rename target conflicts with sandbox env")
+    return {renames.get(name, name): value for name, value in secret_env.items()}
+
+
 class Attempt:
     def __init__(
         self,
@@ -1002,6 +1022,7 @@ class Attempt:
         command: Sequence[str],
         *,
         extra_env: Mapping[str, str] | None = None,
+        secret_env_renames: Mapping[str, str] | None = None,
         timeout: float | None = 900.0,
     ) -> ContainerResult:
         check = self.verify_load()
@@ -1018,13 +1039,14 @@ class Attempt:
         disallowed = sorted(set(secret_env) - ALLOWED_SECRET_ENV)
         if disallowed:
             raise SandboxError(f"extra env is not allowed in the sandbox: {', '.join(disallowed)}")
+        container_secret_env = _container_secret_env(secret_env, secret_env_renames)
         spec = RunSpec(
             image_ref=self.image.ref,
             mounts=((self.repo_dir, CONTAINER_REPO), (self.home_dir, CONTAINER_HOME)),
             workdir=CONTAINER_REPO,
             command=tuple(command),
             env=dict(BASE_ENV),
-            secret_env=secret_env,
+            secret_env=container_secret_env,
             timeout=timeout,
             name=f"eval-run-{self.attempt_id}",
         )
@@ -1036,6 +1058,7 @@ class Attempt:
         command: Sequence[str],
         *,
         extra_env: Mapping[str, str] | None = None,
+        secret_env_renames: Mapping[str, str] | None = None,
         timeout: float | None = 900.0,
     ) -> ContainerResult:
         """Run one follow-up invocation in the same attempt mounts and home."""
@@ -1055,13 +1078,14 @@ class Attempt:
         disallowed = sorted(set(secret_env) - ALLOWED_SECRET_ENV)
         if disallowed:
             raise SandboxError(f"extra env is not allowed in the sandbox: {', '.join(disallowed)}")
+        container_secret_env = _container_secret_env(secret_env, secret_env_renames)
         spec = RunSpec(
             image_ref=self.image.ref,
             mounts=((self.repo_dir, CONTAINER_REPO), (self.home_dir, CONTAINER_HOME)),
             workdir=CONTAINER_REPO,
             command=tuple(command),
             env=dict(BASE_ENV),
-            secret_env=secret_env,
+            secret_env=container_secret_env,
             timeout=timeout,
             name=f"eval-followup-{self.attempt_id}",
         )
