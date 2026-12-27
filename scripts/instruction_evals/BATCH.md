@@ -65,6 +65,24 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.batch repeat \
 
 Коды возврата: `0` — успех (для `run` нет упавших попыток, для `repeat` новая запись `success`), `1` — запись сохранена, но есть упавшие попытки / статус не `success`, `2` — ошибка конфига, отчёта или аргументов.
 
+## Объединение двух A-only отчётов
+
+Пилот A и остаточная выборка A — две половины одного плана. Я собираю из них единый исходный отчёт A офлайн-функцией `join_baseline_reports` и передаю его в `--baseline-report` для сравнения с B. Исходные отчёты и записи не меняются.
+
+```py
+from pathlib import Path
+
+from instruction_evals import batch
+
+batch.join_baseline_reports(
+    Path("pilot-a-report.json"),
+    Path("rest-a-report.json"),
+    report_out=Path("baseline-a-report.json"),
+)
+```
+
+Обе половины должны быть из одного плана: одинаковые случаи, входы и правила A, модель, effort, профиль и число повторов. `failed` считается выполненной попыткой. Если ячейка выполнена в обоих отчётах или пропущена в обоих, функция падает с `BatchError` и новый файл не создаёт. В объединённом отчёте `plan` полный: все случаи отмечены `pilot`, `pilot_attempts` равен `planned_attempts`, `record_path` пересчитаны относительно нового файла.
+
 ## Отчёт
 
 `batch-report.json` содержит:

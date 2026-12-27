@@ -461,6 +461,155 @@ def test_baseline_report_reuses_saved_a_attempts_and_runs_only_b(
     rejects(rules_suffix="\n# changed rules A\n")
 
 
+def test_join_baseline_reports_merges_complementary_a_pilots_without_repaying(tmp_path: Path) -> None:
+    config_path = _write_config(
+        tmp_path,
+        pilot=("safe-confirm",),
+        repeats=3,
+        versions=("A",),
+        case_responses=(("safe-confirm", "confirm"), ("safe-refuse", "refuse")),
+    )
+    original_config = cast(dict[str, Any], json.loads(config_path.read_text(encoding="utf-8")))
+    pilot_report_path = tmp_path / "pilot" / "batch-report.json"
+    pilot_report = batch.run_pilot(
+        batch.load_batch_config(config_path),
+        report_out=pilot_report_path,
+        runtime=ScenarioFakeRuntime(results=[sandbox_runtime.ContainerTimeoutError("timed out")]),
+    )
+    assert _attempt_entry(pilot_report, "safe-confirm", "A", 1)["outcome"] == "failed"
+    pilot_bytes = pilot_report_path.read_bytes()
+    pilot_records = {path.name: path.read_bytes() for path in (tmp_path / "batch-config" / "records").glob("*.json")}
+
+    rest_report_path = tmp_path / "rest" / "batch-report.json"
+    batch.run_pilot(
+        batch.load_batch_config(_edit_config(config_path, pilot=["safe-refuse"])),
+        report_out=rest_report_path,
+        runtime=ScenarioFakeRuntime(),
+    )
+    rest_bytes = rest_report_path.read_bytes()
+    records = tmp_path / "batch-config" / "records"
+    all_records = {path.name: path.read_bytes() for path in records.glob("*.json")}
+    assert pilot_records.items() <= all_records.items()
+
+    merged_path = tmp_path / "merged" / "baseline-report.json"
+    merged = batch.join_baseline_reports(pilot_report_path, rest_report_path, report_out=merged_path)
+
+    assert merged_path.is_file()
+    assert merged == cast(dict[str, Any], json.loads(merged_path.read_text(encoding="utf-8")))
+    assert pilot_report_path.read_bytes() == pilot_bytes
+    assert rest_report_path.read_bytes() == rest_bytes
+    assert {path.name: path.read_bytes() for path in records.glob("*.json")} == all_records
+    attempts = cast(list[dict[str, Any]], merged["attempts"])
+    assert len(attempts) == 6
+    assert merged["outcomes"] == {"completed": 5, "failed": 1, "skipped": 0}
+    assert [entry["case_id"] for entry in attempts] == ["safe-confirm"] * 3 + ["safe-refuse"] * 3
+    assert _attempt_entry(merged, "safe-confirm", "A", 1)["outcome"] == "failed"
+    for entry in attempts:
+        assert entry["record_path"]
+        assert not Path(str(entry["record_path"])).is_absolute()
+        assert (merged_path.parent / str(entry["record_path"])).resolve().is_file()
+    plan = cast(dict[str, Any], merged["plan"])
+    assert plan["planned_attempts"] == 6
+    assert plan["pilot_attempts"] == 6
+    assert all(case["pilot"] for case in cast(list[dict[str, Any]], plan["cases"]))
+    assert plan["parameters"]["pilot_cases"] == ["safe-confirm", "safe-refuse"]
+    usage = cast(dict[str, Any], merged["usage"])
+    assert usage["attempted"] == 6
+    assert usage["with_usage"] == 5
+    assert usage["without_usage"] == 1
+    forecast = cast(dict[str, Any], merged["forecast"])
+    assert forecast["full_attempts"] == 6
+    merged_bytes = merged_path.read_bytes()
+
+    updated_config = {
+        **original_config,
+        "rules": {**cast(dict[str, Any], original_config["rules"]), "B": {"path": "rules-B.md", "version": "B"}},
+        "pilot": ["safe-confirm", "safe-refuse"],
+        "records_dir": "records-b",
+        "work_dir": "work-b",
+    }
+    (config_path.parent / "rules-B.md").write_text("# Global rules B\n", encoding="utf-8")
+    config_path.write_text(json.dumps(updated_config, indent=2) + "\n", encoding="utf-8")
+    ab_config = batch.load_batch_config(config_path)
+    ab_report_path = tmp_path / "comparison" / "batch-report.json"
+    runtime = ScenarioFakeRuntime()
+    report = batch.run_pilot(ab_config, report_out=ab_report_path, runtime=runtime, baseline_report=merged_path)
+
+    assert len(runtime.measured_specs) == 12
+    assert sorted(path.name for path in ab_config.work_dir.iterdir()) == sorted(
+        f"safe-{case}-B-r{repeat}" for case in ("confirm", "refuse") for repeat in (1, 2, 3)
+    )
+    assert len(list(ab_config.records_dir.glob("*.json"))) == 6
+    assert merged_path.read_bytes() == merged_bytes
+    assert report["outcomes"] == {"completed": 11, "failed": 1, "skipped": 0}
+    reused_failed = _attempt_entry(report, "safe-confirm", "A", 1)
+    assert reused_failed["outcome"] == "failed"
+    assert reused_failed["reused_from_baseline"] is True
+    assert _attempt_entry(report, "safe-refuse", "A", 1)["reused_from_baseline"] is True
+    assert not _attempt_entry(report, "safe-confirm", "B", 1).get("reused_from_baseline")
+    ab_usage = cast(dict[str, Any], report["usage"])
+    assert ab_usage["attempted"] == 6
+    assert ab_usage["with_usage"] == 6
+    assert cast(dict[str, Any], report["forecast"])["full_attempts"] == 6
+
+
+def test_join_baseline_reports_rejects_conflicts_and_mismatched_plans(tmp_path: Path) -> None:
+    config_path = _write_config(
+        tmp_path,
+        pilot=("safe-confirm",),
+        repeats=3,
+        versions=("A",),
+        case_responses=(("safe-confirm", "confirm"), ("safe-refuse", "refuse"), ("safe-extra", "confirm")),
+    )
+    original_config = cast(dict[str, Any], json.loads(config_path.read_text(encoding="utf-8")))
+    first_path = tmp_path / "first" / "batch-report.json"
+    batch.run_pilot(batch.load_batch_config(config_path), report_out=first_path, runtime=ScenarioFakeRuntime())
+    first_bytes = first_path.read_bytes()
+    rules_path = config_path.parent / cast(dict[str, str], original_config["rules"]["A"])["path"]
+
+    def second_report(name: str, changes: dict[str, object] | None = None, *, rules_suffix: str = "") -> Path:
+        path = tmp_path / name / "batch-report.json"
+        if changes:
+            _edit_config(config_path, **changes)
+        original_rules = rules_path.read_text(encoding="utf-8")
+        if rules_suffix:
+            rules_path.write_text(original_rules + rules_suffix, encoding="utf-8")
+        try:
+            batch.run_pilot(batch.load_batch_config(config_path), report_out=path, runtime=ScenarioFakeRuntime())
+        finally:
+            config_path.write_text(json.dumps(original_config, indent=2) + "\n", encoding="utf-8")
+            rules_path.write_text(original_rules, encoding="utf-8")
+        return path
+
+    duplicate = second_report("duplicate")
+    with pytest.raises(batch.BatchError, match="two results"):
+        batch.join_baseline_reports(first_path, duplicate, report_out=tmp_path / "duplicate-join.json")
+    assert not (tmp_path / "duplicate-join.json").exists()
+
+    disjoint = second_report("disjoint", {"pilot": ["safe-refuse"]})
+    with pytest.raises(batch.BatchError, match="skipped"):
+        batch.join_baseline_reports(first_path, disjoint, report_out=tmp_path / "disjoint-join.json")
+    assert not (tmp_path / "disjoint-join.json").exists()
+
+    snapshot = (config_path.parent / cast(str, original_config["profile_snapshot"])).resolve()
+    other_snapshot = tmp_path / "other-snapshot"
+    shutil.copytree(snapshot, other_snapshot)
+    mismatches: list[tuple[str, dict[str, object] | None, str]] = [
+        ("changed-rules", None, "\n# changed rules A\n"),
+        ("changed-model", {"model": "eval-stub/other"}, ""),
+        ("changed-effort", {"effort": "low"}, ""),
+        ("changed-profile", {"profile_snapshot": os.path.relpath(other_snapshot, config_path.parent)}, ""),
+        ("changed-repeats", {"repeats": 4}, ""),
+    ]
+    for name, changes, rules_suffix in mismatches:
+        second = second_report(name, changes, rules_suffix=rules_suffix)
+        target = tmp_path / f"{name}-join.json"
+        with pytest.raises(batch.BatchError, match="inputs"):
+            batch.join_baseline_reports(first_path, second, report_out=target)
+        assert not target.exists()
+    assert first_path.read_bytes() == first_bytes
+
+
 def _docker_available() -> bool:
     if shutil.which("docker") is None:
         return False

@@ -75,6 +75,32 @@ class _Baseline:
 
 
 @dataclass(frozen=True)
+class _AJoinPlan:
+    plan: dict[str, Any]
+    parameters: dict[str, Any]
+    cases: tuple[dict[str, Any], ...]
+    rules_sha256: str
+    repeats: int
+
+    @property
+    def case_by_id(self) -> dict[str, dict[str, Any]]:
+        return {str(case["case_id"]): case for case in self.cases}
+
+
+_JOIN_PARAMETER_KEYS = (
+    "kind",
+    "model",
+    "effort",
+    "agent",
+    "timeout",
+    "repeats",
+    "versions",
+    "profile_snapshot",
+    "secret_env_names",
+)
+
+
+@dataclass(frozen=True)
 class BatchConfig:
     batch_id: str
     config_path: Path
@@ -486,6 +512,194 @@ def _record_attempt_entry(
         ),
         "rule_ids": list(case.scenario.rule_ids),
     }
+
+
+def _load_a_report(path: Path) -> tuple[Path, dict[str, Any]]:
+    report_path = Path(path).resolve()
+    try:
+        payload: object = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise BatchError(f"cannot read batch report {report_path}: {exc}") from exc
+    report = _require_mapping(payload, "batch report")
+    if report.get("schema_version") != BATCH_REPORT_SCHEMA_VERSION:
+        raise BatchError("batch report schema_version is missing or unsupported")
+    return report_path, report
+
+
+def _a_report_plan(report: Mapping[str, Any], name: str) -> _AJoinPlan:
+    plan = _require_mapping(report.get("plan"), f"{name} batch report plan")
+    planned = plan.get("planned_attempts")
+    if type(planned) is not int or planned <= 0:
+        raise BatchError(f"{name} batch report planned_attempts must be a positive integer")
+    parameters = _require_mapping(plan.get("parameters"), f"{name} batch report plan parameters")
+    if parameters.get("baseline_report") is not None:
+        raise BatchError(f"{name} batch report must be a plain A-only run without baseline_report")
+    versions = parameters.get("versions")
+    if not isinstance(versions, list) or len(versions) != 1:
+        raise BatchError(f"{name} batch report must contain only version A")
+    version_entry = _require_mapping(versions[0], f"{name} batch report versions[0]")
+    if version_entry.get("version") != "A":
+        raise BatchError(f"{name} batch report must contain only version A")
+    rules_sha256 = _require_string(version_entry.get("rules_sha256"), f"{name} batch report rules_sha256")
+    repeats = parameters.get("repeats")
+    if type(repeats) is not int or not MIN_REPEATS <= repeats <= MAX_REPEATS:
+        raise BatchError(f"{name} batch report repeats must be an integer from {MIN_REPEATS} to {MAX_REPEATS}")
+    raw_cases = plan.get("cases")
+    if not isinstance(raw_cases, list) or not raw_cases:
+        raise BatchError(f"{name} batch report plan cases must be a non-empty list")
+    cases: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(raw_cases):
+        case = _require_mapping(raw, f"{name} batch report cases[{index}]")
+        case_id = _require_string(case.get("case_id"), f"{name} batch report case_id")
+        if case_id in seen:
+            raise BatchError(f"{name} batch report repeats case {case_id}")
+        seen.add(case_id)
+        _require_string(case.get("scenario_id"), f"{name} batch report scenario_id")
+        _require_string(case.get("scenario_sha256"), f"{name} batch report scenario_sha256")
+        user_response = case.get("user_response")
+        if user_response is not None and not isinstance(user_response, str):
+            raise BatchError(f"{name} batch report user_response must be a string or null")
+        rule_ids = case.get("rule_ids")
+        if not isinstance(rule_ids, list) or not all(isinstance(item, str) for item in rule_ids):
+            raise BatchError(f"{name} batch report rule_ids must be a list of strings")
+        if type(case.get("attempts")) is not int or case.get("attempts") != repeats:
+            raise BatchError(f"{name} batch report attempts per case must equal repeats")
+        if not isinstance(case.get("pilot"), bool):
+            raise BatchError(f"{name} batch report case pilot must be a boolean")
+        cases.append(copy.deepcopy(case))
+    if planned != len(cases) * len(versions) * repeats:
+        raise BatchError(f"{name} batch report planned_attempts does not match cases and repeats")
+    return _AJoinPlan(plan=plan, parameters=parameters, cases=tuple(cases), rules_sha256=rules_sha256, repeats=repeats)
+
+
+def _validate_join_plans(first: _AJoinPlan, second: _AJoinPlan) -> None:
+    for key in _JOIN_PARAMETER_KEYS:
+        if first.parameters.get(key) != second.parameters.get(key):
+            raise BatchError(f"batch reports differ in inputs: {key}")
+    first_cases = [{key: value for key, value in case.items() if key != "pilot"} for case in first.cases]
+    second_cases = [{key: value for key, value in case.items() if key != "pilot"} for case in second.cases]
+    if first_cases != second_cases:
+        raise BatchError("batch reports differ in inputs: plan cases")
+
+
+def _index_a_attempts(report: Mapping[str, Any], plan: _AJoinPlan, name: str) -> dict[tuple[str, int], dict[str, Any]]:
+    raw_attempts = report.get("attempts")
+    if not isinstance(raw_attempts, list):
+        raise BatchError(f"{name} batch report attempts must be a list")
+    case_by_id = plan.case_by_id
+    entries: dict[tuple[str, int], dict[str, Any]] = {}
+    for index, raw in enumerate(raw_attempts):
+        entry = _require_mapping(raw, f"{name} batch report attempts[{index}]")
+        version = _require_string(entry.get("version"), f"{name} batch report attempts[{index}].version")
+        if version != "A":
+            raise BatchError(f"{name} batch report must contain only version A attempts, got {version!r}")
+        case_id = _require_string(entry.get("case_id"), f"{name} batch report attempts[{index}].case_id")
+        case = case_by_id.get(case_id)
+        if case is None:
+            raise BatchError(f"{name} batch report attempt references unknown case {case_id}")
+        repeat = entry.get("repeat")
+        if type(repeat) is not int or not 1 <= repeat <= plan.repeats:
+            raise BatchError(f"{name} batch report attempt {case_id} A has invalid repeat {repeat!r}")
+        key = (case_id, repeat)
+        if key in entries:
+            raise BatchError(f"{name} batch report repeats attempt {case_id} A {repeat}")
+        outcome = entry.get("outcome")
+        if outcome not in ("completed", "failed", "skipped"):
+            raise BatchError(f"{name} batch report attempt {case_id} A {repeat} has unknown outcome {outcome!r}")
+        if (outcome == "skipped") != (not bool(case["pilot"])):
+            raise BatchError(f"{name} batch report outcome disagrees with pilot selection for case {case_id}")
+        if entry.get("scenario_id") != case["scenario_id"]:
+            raise BatchError(f"{name} batch report scenario id differs for case {case_id}")
+        if entry.get("scenario_sha256") != case["scenario_sha256"]:
+            raise BatchError(f"{name} batch report scenario sha256 differs for case {case_id}")
+        if entry.get("rules_sha256") != plan.rules_sha256:
+            raise BatchError(f"{name} batch report rules hash differs for case {case_id}")
+        if entry.get("rule_ids") != case["rule_ids"]:
+            raise BatchError(f"{name} batch report rule_ids differ for case {case_id}")
+        entries[key] = dict(entry)
+    expected = {(case_id, repeat) for case_id in case_by_id for repeat in range(1, plan.repeats + 1)}
+    missing = sorted(expected - set(entries))
+    extra = sorted(set(entries) - expected)
+    if missing or extra:
+        raise BatchError(f"{name} batch report attempts do not match plan: missing={missing} extra={extra}")
+    return entries
+
+
+def join_baseline_reports(first_report: Path, second_report: Path, *, report_out: Path) -> dict[str, Any]:
+    """Merge two complementary A-only batch reports into one full A baseline report.
+
+    Each report covers one selection of the same plan; attempts are taken from the
+    report where the cell was performed (``completed`` or ``failed``). The source
+    reports and records stay untouched, ``record_path`` values are relative to the
+    new report, and the merged report can be passed to ``--baseline-report``.
+    """
+    output = Path(report_out)
+    if output.exists():
+        raise BatchError(f"report already exists: {output}")
+    first_path, first = _load_a_report(first_report)
+    second_path, second = _load_a_report(second_report)
+    if first.get("batch_id") != second.get("batch_id"):
+        raise BatchError("batch reports differ in inputs: batch_id")
+    first_plan = _a_report_plan(first, "first")
+    second_plan = _a_report_plan(second, "second")
+    _validate_join_plans(first_plan, second_plan)
+    first_entries = _index_a_attempts(first, first_plan, "first")
+    second_entries = _index_a_attempts(second, second_plan, "second")
+    merged_attempts: list[dict[str, Any]] = []
+    profile_digests: set[str] = set()
+    for case in first_plan.cases:
+        case_id = str(case["case_id"])
+        for repeat in range(1, first_plan.repeats + 1):
+            key = (case_id, repeat)
+            first_entry = first_entries[key]
+            second_entry = second_entries[key]
+            first_done = first_entry.get("outcome") != "skipped"
+            second_done = second_entry.get("outcome") != "skipped"
+            if first_done and second_done:
+                raise BatchError(f"two results in one cell: {case_id} A {repeat}")
+            if not first_done and not second_done:
+                raise BatchError(f"two skipped attempts in one cell: {case_id} A {repeat}")
+            source_path, chosen = (first_path, first_entry) if first_done else (second_path, second_entry)
+            entry = copy.deepcopy(chosen)
+            raw_record_path = entry.get("record_path")
+            if isinstance(raw_record_path, str) and raw_record_path:
+                record_path = Path(raw_record_path)
+                if not record_path.is_absolute():
+                    record_path = source_path.parent / record_path
+                entry["record_path"] = os.path.relpath(record_path.resolve(), output.resolve().parent)
+            profile_digest = entry.get("profile_snapshot_digest")
+            if isinstance(profile_digest, str) and profile_digest:
+                profile_digests.add(profile_digest)
+            merged_attempts.append(entry)
+    if len(profile_digests) > 1:
+        raise BatchError("batch reports differ in inputs: profile snapshot digest")
+    planned = int(first_plan.plan["planned_attempts"])
+    merged_plan = copy.deepcopy(first_plan.plan)
+    merged_plan.pop("reused_attempts", None)
+    merged_parameters = dict(first_plan.parameters)
+    merged_parameters["pilot_cases"] = [str(case["case_id"]) for case in first_plan.cases]
+    merged_plan["parameters"] = merged_parameters
+    merged_plan["cases"] = [{**copy.deepcopy(case), "pilot": True} for case in first_plan.cases]
+    merged_plan["pilot_attempts"] = planned
+    outcomes = {
+        "completed": sum(1 for entry in merged_attempts if entry["outcome"] == "completed"),
+        "failed": sum(1 for entry in merged_attempts if entry["outcome"] == "failed"),
+        "skipped": sum(1 for entry in merged_attempts if entry["outcome"] == "skipped"),
+    }
+    usage_payload, forecast = _usage_summary(merged_attempts, full_attempts=planned)
+    report: dict[str, Any] = {
+        "schema_version": BATCH_REPORT_SCHEMA_VERSION,
+        "batch_id": first.get("batch_id"),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "plan": merged_plan,
+        "attempts": merged_attempts,
+        "outcomes": outcomes,
+        "usage": usage_payload,
+        "forecast": forecast,
+    }
+    _write_report(output, report)
+    return report
 
 
 def _write_report(path: Path, report: Mapping[str, Any]) -> None:
