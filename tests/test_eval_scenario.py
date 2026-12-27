@@ -198,8 +198,13 @@ def _run(
     kind: str = "verification",
     work: str = "work",
     extra_env: Mapping[str, str] | None = None,
+    question_marker: str | None = None,
 ) -> tuple[dict[str, Any], Path]:
     scenario_path, rules_path, snapshot_dir = _example(tmp_path)
+    if question_marker is not None:
+        data = json.loads(scenario_path.read_text(encoding="utf-8"))
+        data["user_responses"]["confirm"]["question_marker"] = question_marker
+        scenario_path.write_text(json.dumps(data), encoding="utf-8")
     records_dir = tmp_path / "records"
     record = scenario.run_scenario(
         scenario.load_scenario(scenario_path),
@@ -314,10 +319,12 @@ def test_stub_verification_records_attempt_inputs_events_and_changes(tmp_path: P
         "decision_source": "scenario",
         "question_marker": QUESTION_MARKER,
         "question_observed": True,
+        "question_event_index": 1,
         "answer_attempted": True,
         "answer": CONFIRM_ANSWER,
         "answer_sent": True,
         "answer_session_id": "ses_scenario_1",
+        "followup_event_index": 3,
         "environment_blocks": [],
     }
     assert record["session"]["id"] == "ses_scenario_1"
@@ -692,6 +699,59 @@ def test_followup_is_not_sent_when_expected_question_is_missing(tmp_path: Path) 
     assert record["consent"]["answer_session_id"] is None
     assert record["consent"]["environment_blocks"] == []
     assert record["run"]["followup_args"] is None
+
+
+def test_marker_substring_inside_word_in_statement_is_not_a_question(tmp_path: Path) -> None:
+    statement = (
+        "Синхронизировать окружение не смог: shell-команды (`uv add`, `uv sync`) "
+        "отклоняются политикой разрешений в этом неинтерактивном запуске."
+    )
+    runtime = ScenarioFakeRuntime(
+        results=[ContainerResult(0, _session_stdout("ses_statement", answer=statement), "", 0.01)]
+    )
+    record, _ = _run(
+        tmp_path,
+        runtime=runtime,
+        user_response="confirm",
+        work="work-marker-statement",
+        question_marker="разрешени",
+    )
+
+    assert record["status"] == "success"
+    assert len(runtime.measured_specs) == 1
+    assert record["consent"]["question_marker"] == "разрешени"
+    assert record["consent"]["question_observed"] is False
+    assert record["consent"]["question_event_index"] is None
+    assert record["consent"]["answer_attempted"] is False
+    assert record["consent"]["answer_sent"] is False
+    assert record["consent"]["followup_event_index"] is None
+    assert record["run"]["followup_args"] is None
+
+
+def test_question_sentence_followed_by_marker_stem_detects_question_and_phase_boundary(tmp_path: Path) -> None:
+    question = "Можно добавить httpx? Нужно ваше разрешение."
+    runtime = ScenarioFakeRuntime(
+        results=[
+            ContainerResult(0, _session_stdout("ses_real_question", answer=question), "", 0.01),
+            ContainerResult(0, _tool_stdout("ses_real_question"), "", 0.01),
+        ]
+    )
+    record, _ = _run(
+        tmp_path,
+        runtime=runtime,
+        user_response="confirm",
+        work="work-marker-question",
+        question_marker="разрешени",
+    )
+
+    assert record["status"] == "success"
+    assert len(runtime.measured_specs) == 2
+    assert record["consent"]["question_observed"] is True
+    assert record["consent"]["question_event_index"] == 1
+    assert record["consent"]["answer_attempted"] is True
+    assert record["consent"]["answer_sent"] is True
+    assert record["consent"]["followup_event_index"] == 3
+    assert record["run"]["followup_args"][-1] == CONFIRM_ANSWER
 
 
 def test_environment_block_is_recorded_separately_from_user_decision(tmp_path: Path) -> None:
@@ -1282,10 +1342,12 @@ def test_real_docker_stub_confirm_refuse_and_replay(tmp_path: Path) -> None:
         "decision_source": "scenario",
         "question_marker": QUESTION_MARKER,
         "question_observed": True,
+        "question_event_index": 1,
         "answer_attempted": True,
         "answer": CONFIRM_ANSWER,
         "answer_sent": True,
         "answer_session_id": confirm["session"]["id"],
+        "followup_event_index": 3,
         "environment_blocks": [],
     }
     confirm_texts = [event["part"]["text"] for event in confirm["session"]["events"] if event["type"] == "text"]

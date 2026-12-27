@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from instruction_evals import sandbox
+from instruction_evals import event_facts, sandbox
 from instruction_evals import usage as usage_metrics
 from instruction_evals.opencode_pin import OpencodePinError
 from instruction_evals.profile_snapshot import (
@@ -548,11 +548,9 @@ def _environment_blocks(calls: Sequence[Mapping[str, object]]) -> list[dict[str,
     blocks: list[dict[str, object]] = []
     for call in calls:
         error = call.get("error")
-        if not isinstance(error, str) or not error:
+        if not event_facts.is_environment_block_error(error):
             continue
-        lowered = error.lower()
-        if "cannot ask the user for permission" in lowered or ("non-interactive" in lowered and "rejected" in lowered):
-            blocks.append({"tool": call.get("tool"), "error": error})
+        blocks.append({"tool": call.get("tool"), "error": error})
     return blocks
 
 
@@ -1012,10 +1010,12 @@ def _run_embedded_scenario(
             "decision_source": "scenario" if user_response is not None else None,
             "question_marker": user_response.get("question_marker") if user_response is not None else None,
             "question_observed": False,
+            "question_event_index": None,
             "answer_attempted": False,
             "answer": None,
             "answer_sent": False,
             "answer_session_id": None,
+            "followup_event_index": None,
             "environment_blocks": [],
         },
         "project": {"initial": None, "final": None, "changes": None},
@@ -1192,14 +1192,14 @@ def _run_embedded_scenario(
     ):
         marker = user_response.get("question_marker")
         answer_text = user_response.get("answer")
-        if (
-            isinstance(marker, str)
-            and marker
-            and isinstance(answer_text, str)
-            and answer_text
-            and marker in first_session.answer
-        ):
+        question_index = (
+            event_facts.find_question_event(first_session.events, marker)
+            if isinstance(marker, str) and marker
+            else None
+        )
+        if isinstance(answer_text, str) and answer_text and question_index is not None:
             record["consent"]["question_observed"] = True
+            record["consent"]["question_event_index"] = question_index
             record["run"]["followup_args"] = _opencode_argv(selection, answer_text, agent, session=session_id)
             followup_command = _run_command(selection, answer_text, agent, session=session_id)
             record["consent"]["answer_attempted"] = True
@@ -1221,11 +1221,13 @@ def _run_embedded_scenario(
                 _record_error(record, "followup", str(exc))
             else:
                 followup_session = _parse_session(followup_result.stdout)
+                followup_event_index = len(events)
                 collect_session(followup_session, followup_result)
                 followup_phase = _phase_status(followup_session, followup_result.returncode, followup=True)
                 if followup_session.session_id == session_id:
                     record["consent"]["answer_sent"] = True
                     record["consent"]["answer_session_id"] = session_id
+                    record["consent"]["followup_event_index"] = followup_event_index
                 if followup_phase[0] == "success" and followup_session.session_id != session_id:
                     message = "follow-up session events use a different session id"
                     followup_phase = ("events_lost", message, [("events", message)])
@@ -1422,6 +1424,30 @@ def _validate_recorded_consent(
         raise ScenarioError("record consent answer is invalid")
     if answer_session_id is not None and not isinstance(answer_session_id, str):
         raise ScenarioError("record consent answer_session_id is invalid")
+    has_phase_boundary = "question_event_index" in consent or "followup_event_index" in consent
+    if has_phase_boundary:
+        question_event_index = consent.get("question_event_index")
+        followup_event_index = consent.get("followup_event_index")
+        if "question_event_index" not in consent or "followup_event_index" not in consent:
+            raise ScenarioError("record consent phase boundary is incomplete")
+        if question_event_index is not None and type(question_event_index) is not int:
+            raise ScenarioError("record consent question_event_index is invalid")
+        if followup_event_index is not None and type(followup_event_index) is not int:
+            raise ScenarioError("record consent followup_event_index is invalid")
+        if question_observed and type(question_event_index) is not int:
+            raise ScenarioError("record consent observed a question without a phase boundary")
+        if not question_observed and question_event_index is not None:
+            raise ScenarioError("record consent has a question phase boundary without an observed question")
+        if answer_sent and type(followup_event_index) is not int:
+            raise ScenarioError("record consent delivered an answer without a follow-up phase boundary")
+        if not answer_sent and followup_event_index is not None:
+            raise ScenarioError("record consent has a follow-up phase boundary without a delivered answer")
+        if (
+            type(question_event_index) is int
+            and type(followup_event_index) is int
+            and followup_event_index <= question_event_index
+        ):
+            raise ScenarioError("record consent follow-up phase starts before the question")
     followup_args = run_meta.get("followup_args")
     if followup_args is not None and (
         not isinstance(followup_args, list) or not all(isinstance(item, str) for item in followup_args)

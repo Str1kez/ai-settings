@@ -44,11 +44,17 @@ PYTHONPATH=scripts .venv/bin/python -m instruction_evals.blind review \
 
 ```python
 from instruction_evals import blind
+from instruction_evals.sandbox_runtime import DockerRuntime
 
 record_a = blind.load_record(Path("records/a.json"))
 record_b = blind.load_record(Path("records/b.json"))
 pair = blind.build_pair(record_a, record_b)
-judge = blind.ContainerJudge(model="provider/judge-model", effort="high", secret_env={"OPENCODE_PROVIDER_KEY": key})
+judge = blind.ContainerJudge(
+    model="provider/judge-model",
+    effort="high",
+    secret_env={"OPENCODE_PROVIDER_KEY": key},
+    runtime=DockerRuntime(),
+)
 result = blind.review_pair(pair, judge)
 ```
 
