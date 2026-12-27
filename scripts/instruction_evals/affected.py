@@ -30,6 +30,8 @@ DEFAULT_SCENARIO_DIR = SCRIPT_DIR / "data" / "scenarios"
 TARGETS_FILE = "targets.json"
 INSTRUCTION_WRAPPERS = frozenset({"CLAUDE.md", "GEMINI.md"})
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+")
+_LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+\.)\s+")
 
 
 class AffectedError(Exception):
@@ -110,6 +112,68 @@ def _anchor_lines(text: str, anchor: str) -> set[int]:
     return {index for index, line in enumerate(text.splitlines(), start=1) if needle in line}
 
 
+def _rule_area(text: str, anchor: str) -> set[int]:
+    """Line numbers of the block governed by a rule anchor."""
+    needle = anchor.strip()
+    if not text or not needle:
+        return set()
+    lines = text.splitlines()
+    areas: set[int] = set()
+    for index, line in enumerate(lines):
+        if needle not in line:
+            continue
+        stripped = line.strip()
+        heading = _HEADING_RE.match(stripped)
+        if heading is not None:
+            level = len(heading.group(1))
+            end = index
+            for position in range(index + 1, len(lines)):
+                next_heading = _HEADING_RE.match(lines[position].strip())
+                if next_heading is not None and len(next_heading.group(1)) <= level:
+                    break
+                end = position
+            areas.update(range(index + 1, end + 2))
+            continue
+        if _LIST_MARKER_RE.match(stripped):
+            end = index
+            for position in range(index + 1, len(lines)):
+                continuation = lines[position]
+                if not continuation.strip() or not continuation.startswith((" ", "\t")):
+                    break
+                end = position
+            areas.update(range(index + 1, end + 2))
+            continue
+        if stripped.startswith("|"):
+            areas.add(index + 1)
+            continue
+        start = index
+        while start > 0:
+            previous = lines[start - 1]
+            previous_stripped = previous.strip()
+            if (
+                not previous_stripped
+                or _HEADING_RE.match(previous_stripped)
+                or _LIST_MARKER_RE.match(previous_stripped)
+                or previous_stripped.startswith("|")
+            ):
+                break
+            start -= 1
+        end = index
+        while end + 1 < len(lines):
+            following = lines[end + 1]
+            following_stripped = following.strip()
+            if (
+                not following_stripped
+                or _HEADING_RE.match(following_stripped)
+                or _LIST_MARKER_RE.match(following_stripped)
+                or following_stripped.startswith("|")
+            ):
+                break
+            end += 1
+        areas.update(range(start + 1, end + 2))
+    return areas
+
+
 def _scenario_index(loaded: dataset.Dataset) -> dict[str, set[str]]:
     index: dict[str, set[str]] = {}
     for case in loaded.cases:
@@ -188,21 +252,32 @@ def analyze(
             if path in whole_file:
                 affected_here = list(file_rules)
                 has_text = True
+                uncovered = False
             else:
                 old_lines, new_lines, has_text = hunks.get(path, (set(), set(), False))
                 old_text = _base_text(repo_root, base or "", path) if base else ""
                 new_text = _working_text(repo_root, path)
                 affected_here = []
+                old_covered: set[int] = set()
+                new_covered: set[int] = set()
                 for rule in file_rules:
                     old_anchor = _anchor_lines(old_text, rule.source.anchor)
                     new_anchor = _anchor_lines(new_text, rule.source.anchor)
-                    if old_anchor & old_lines or new_anchor & new_lines:
+                    old_area = _rule_area(old_text, rule.source.anchor)
+                    new_area = _rule_area(new_text, rule.source.anchor)
+                    if (
+                        old_anchor & old_lines
+                        or new_anchor & new_lines
+                        or old_area & old_lines
+                        or new_area & new_lines
+                        or (old_anchor and not new_anchor)
+                        or (new_anchor and not old_anchor)
+                    ):
                         affected_here.append(rule)
-                    elif old_anchor and not new_anchor:
-                        affected_here.append(rule)
-                    elif new_anchor and not old_anchor:
-                        affected_here.append(rule)
-            if has_text and not affected_here:
+                        old_covered.update(old_anchor, old_area)
+                        new_covered.update(new_anchor, new_area)
+                uncovered = bool(old_lines - old_covered or new_lines - new_covered)
+            if has_text and (not affected_here or uncovered):
                 unmapped_files.append(path)
             for rule in affected_here:
                 if rule not in affected_rules:

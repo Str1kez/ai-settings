@@ -433,3 +433,59 @@ def test_installed_global_rules_do_not_load_local_policy_in_other_project(tmp_pa
     assert policy not in combined
     assert "Local instruction checks" not in combined
     assert "/home/node/repo/" + POLICY_PATH not in _sources(capture)
+
+
+def test_rule_area_body_change_with_anchor_change_selects_both_rules(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "docs/ai").mkdir(parents=True)
+    path = repo / "docs/ai/coding-standards.md"
+    base_file = (REPO_ROOT / "docs/ai/coding-standards.md").read_text(encoding="utf-8")
+    path.write_text(base_file, encoding="utf-8")
+    _git_init_commit(repo, tmp_path / "home")
+    high_risk_line = "- A minimal regression or contract test is required and is written first."
+    anchor_line = "- Do not create a test per function, private method, trivial branch, or static"
+    assert high_risk_line in base_file
+    assert anchor_line in base_file
+    path.write_text(
+        base_file.replace(high_risk_line, high_risk_line + " (уточнение)").replace(
+            anchor_line, anchor_line + " (уточнение)"
+        ),
+        encoding="utf-8",
+    )
+
+    result, payload = _affected(repo, "--base", "HEAD")
+
+    assert result.returncode == 0, result.stderr
+    assert payload["ok"] is True
+    assert [rule["id"] for rule in payload["rules"]] == ["REV-04", "REV-05"]
+    assert {"self-check-high-risk", "review-test-budget-no-per-method"} <= set(payload["scenarios"])
+    assert payload["uncovered_rules"] == []
+    assert payload["unmapped_files"] == []
+
+
+def test_uncovered_fragment_next_to_changed_anchor_stops_check(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "docs/ai").mkdir(parents=True)
+    path = repo / "docs/ai/coding-standards.md"
+    base_file = (REPO_ROOT / "docs/ai/coding-standards.md").read_text(encoding="utf-8")
+    path.write_text(base_file, encoding="utf-8")
+    _git_init_commit(repo, tmp_path / "home")
+    intro_line = "Language-agnostic principles. Applies to all code."
+    anchor_line = "- Do not create a test per function, private method, trivial branch, or static"
+    assert intro_line in base_file
+    assert anchor_line in base_file
+    path.write_text(
+        base_file.replace(intro_line, intro_line + " Уточнение без правила.").replace(
+            anchor_line, anchor_line + " (уточнение)"
+        ),
+        encoding="utf-8",
+    )
+
+    result, payload = _affected(repo, "--base", "HEAD")
+
+    assert result.returncode == 1
+    assert payload["ok"] is False
+    assert "REV-05" in [rule["id"] for rule in payload["rules"]]
+    assert payload["unmapped_files"] == ["docs/ai/coding-standards.md"]
