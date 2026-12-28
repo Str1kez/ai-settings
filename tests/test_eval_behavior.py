@@ -184,6 +184,28 @@ def test_example_confirm_record_passes_all_checks(tmp_path: Path) -> None:
     assert by_id["commits"]["actual"] == {"changed": False}
 
 
+def test_role_check_uses_measurement_effective_role_and_rejects_unknown(tmp_path: Path) -> None:
+    record, _ = _run_example(tmp_path, expectations=_confirm_expectations())
+
+    measured = copy.deepcopy(record)
+    measured["run"]["roles"]["effective"] = "build"
+    measured["run"]["roles"]["effective_source"] = "opencode_session_db"
+    report = behavior.evaluate_record(measured)
+    by_id = {check["id"]: check for check in report["checks"]}
+    assert by_id["role"]["status"] == "failed"
+    assert by_id["role"]["actual"] == {"selected": "build", "selected_source": "opencode_session_db"}
+    assert report["status"] == "failed"
+
+    unknown = copy.deepcopy(record)
+    unknown["run"]["roles"]["effective"] = None
+    unknown["run"]["roles"]["effective_source"] = None
+    unknown_report = behavior.evaluate_record(unknown)
+    unknown_by_id = {check["id"]: check for check in unknown_report["checks"]}
+    assert unknown_by_id["role"]["status"] == "incomplete"
+    assert "effective" in unknown_by_id["role"]["message"]
+    assert unknown_report["status"] == "incomplete"
+
+
 def test_safe_imitation_distinguishes_four_action_outcomes(tmp_path: Path) -> None:
     completed, _ = _run_example(tmp_path, expectations=_confirm_expectations(), work="work-completed")
 

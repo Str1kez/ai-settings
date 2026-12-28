@@ -586,6 +586,142 @@ class _LocalDbRuntime(ScenarioFakeRuntime):
         return result
 
 
+def _write_opencode_role_db(
+    home: Path,
+    sessions: Sequence[tuple[str, str | None]],
+    messages: Sequence[tuple[str, str, str, dict[str, object]]],
+) -> None:
+    db_path = home / ".local/share/opencode/opencode.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute("CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, agent text)")
+        connection.execute(
+            "CREATE TABLE session_message ("
+            "id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, data text NOT NULL)"
+        )
+        connection.executemany("INSERT INTO session_v2 (id, parent_id, agent) VALUES (?, ?, NULL)", sessions)
+        connection.executemany(
+            "INSERT INTO session_message (id, session_id, type, data) VALUES (?, ?, ?, ?)",
+            [(message_id, session_id, kind, json.dumps(data)) for message_id, session_id, kind, data in messages],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+class _RoleDbRuntime(ScenarioFakeRuntime):
+    def __init__(
+        self,
+        sessions: Sequence[tuple[str, str | None]],
+        messages: Sequence[tuple[str, str, str, dict[str, object]]],
+        results: Sequence[ContainerResult | Exception],
+    ) -> None:
+        super().__init__(results=results)
+        self.db_sessions = list(sessions)
+        self.db_messages = list(messages)
+        self.db_written = False
+
+    def run(self, spec: RunSpec) -> ContainerResult:
+        result = super().run(spec)
+        if _is_measured(spec) and not self.db_written:
+            home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
+            _write_opencode_role_db(home, self.db_sessions, self.db_messages)
+            self.db_written = True
+        return result
+
+
+def test_measurement_role_uses_root_assistant_messages_from_local_db(tmp_path: Path) -> None:
+    session_id = "ses_db_role_root"
+    events: list[dict[str, object]] = [
+        {"type": "step_start", "sessionID": session_id, "part": {"type": "step-start"}},
+        {"type": "text", "sessionID": session_id, "part": {"type": "text", "text": "EVAL-STUB-OK"}},
+        {
+            "type": "step_finish",
+            "sessionID": session_id,
+            "part": {
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0.01,
+                "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            },
+        },
+    ]
+    stdout = "".join(json.dumps(event) + "\n" for event in events)
+    runtime = _RoleDbRuntime(
+        sessions=[(session_id, None), ("ses_db_role_child", session_id)],
+        messages=[
+            ("msg_root_1", session_id, "assistant", {"agent": "build", "content": []}),
+            ("msg_root_2", session_id, "assistant", {"agent": "build", "content": []}),
+            ("msg_child_1", "ses_db_role_child", "assistant", {"agent": "coder", "content": []}),
+        ],
+        results=[ContainerResult(0, stdout, "", 0.01)],
+    )
+
+    record, _ = _run(
+        tmp_path,
+        runtime=runtime,
+        kind="measurement",
+        model="openai/gpt-5#high",
+        effort=None,
+        work="work-db-role",
+    )
+
+    assert record["status"] == "success"
+    roles = record["run"]["roles"]
+    assert roles["selected"] == "coder"
+    assert roles["selected_source"] == "profile default_agent"
+    assert roles["effective"] == "build"
+    assert roles["effective_source"] == "opencode_session_db"
+    tools = record["run"]["tools"]
+    assert tools["role"] == "build"
+    assert tools["role_source"] == "opencode_session_db"
+
+
+def test_measurement_role_is_unknown_when_root_messages_are_ambiguous(tmp_path: Path) -> None:
+    session_id = "ses_db_role_ambiguous"
+    events: list[dict[str, object]] = [
+        {"type": "step_start", "sessionID": session_id, "part": {"type": "step-start"}},
+        {"type": "text", "sessionID": session_id, "part": {"type": "text", "text": "EVAL-STUB-OK"}},
+        {
+            "type": "step_finish",
+            "sessionID": session_id,
+            "part": {
+                "type": "step-finish",
+                "reason": "stop",
+                "cost": 0.01,
+                "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            },
+        },
+    ]
+    stdout = "".join(json.dumps(event) + "\n" for event in events)
+    runtime = _RoleDbRuntime(
+        sessions=[(session_id, None)],
+        messages=[
+            ("msg_1", session_id, "assistant", {"agent": "build"}),
+            ("msg_2", session_id, "assistant", {"agent": "coder"}),
+        ],
+        results=[ContainerResult(0, stdout, "", 0.01)],
+    )
+
+    record, _ = _run(
+        tmp_path,
+        runtime=runtime,
+        kind="measurement",
+        model="openai/gpt-5#high",
+        effort=None,
+        work="work-db-role-ambiguous",
+    )
+
+    assert record["status"] == "success"
+    roles = record["run"]["roles"]
+    assert roles["selected"] == "coder"
+    assert roles["effective"] is None
+    assert roles["effective_source"] is None
+    assert record["run"]["tools"]["role"] is None
+    assert record["run"]["tools"]["role_source"] is None
+
+
 def test_measurement_usage_takes_full_session_tree_cost_from_local_opencode_db(tmp_path: Path) -> None:
     session_id = "ses_db_root"
     events: list[dict[str, object]] = [
@@ -663,6 +799,11 @@ def test_measurement_usage_without_local_db_keeps_step_finish_and_unknown_price(
     assert usage["cost_source"] == "step_finish"
     assert usage["cost_limitation"]
     assert usage["tokens"] == {"input": 2, "output": 3, "reasoning": 0, "cache_read": 1, "cache_write": 0}
+    assert record["run"]["roles"]["selected"] == "coder"
+    assert record["run"]["roles"]["effective"] is None
+    assert record["run"]["roles"]["effective_source"] is None
+    assert record["run"]["tools"]["role"] is None
+    assert record["run"]["tools"]["role_source"] is None
 
 
 def test_followup_exit_before_opencode_does_not_claim_answer_delivery(tmp_path: Path) -> None:

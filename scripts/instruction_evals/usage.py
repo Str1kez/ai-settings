@@ -9,6 +9,7 @@ Stdlib only, Python 3.9+ (the repo runs scripts under system python3).
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import stat
@@ -19,6 +20,7 @@ from urllib.parse import quote
 
 _OPENCODE_DB_PARTS = (".local", "share", "opencode", "opencode.db")
 OPENCODE_DB_COST_SOURCE = "opencode_session_db"
+OPENCODE_DB_ROLE_SOURCE = "opencode_session_db"
 STEP_FINISH_COST_SOURCE = "step_finish"
 STEP_FINISH_COST_LIMITATION = (
     "OpenCode local session database is missing or incompatible; cost is the observable "
@@ -93,6 +95,52 @@ def session_tree_cost(home_dir: Path, session_id: str) -> float | None:
     finally:
         connection.close()
     return _tree_cost_from_rows(rows, session_id)
+
+
+def session_root_role(home_dir: Path, session_id: str) -> str | None:
+    """Return the agent of the root session's assistant messages, or None if not provable."""
+    db_path = local_opencode_db_path(home_dir)
+    if db_path is None:
+        return None
+    uri = "file:" + quote(str(db_path)) + "?mode=ro"
+    try:
+        connection = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        session_row = connection.execute("SELECT parent_id FROM session_v2 WHERE id = ?", (session_id,)).fetchone()
+        if session_row is None or session_row[0] is not None:
+            return None
+        rows = connection.execute(
+            "SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant'",
+            (session_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+    return _single_agent_from_messages(rows)
+
+
+def _single_agent_from_messages(rows: Sequence[Sequence[object]]) -> str | None:
+    agents: set[str] = set()
+    for row in rows:
+        if len(row) != 1 or not isinstance(row[0], str):
+            return None
+        try:
+            data: object = json.loads(row[0])
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        agent = data.get("agent")
+        if not isinstance(agent, str) or not agent:
+            return None
+        agents.add(agent)
+    if len(agents) != 1:
+        return None
+    return next(iter(agents))
 
 
 def _tree_cost_from_rows(rows: Sequence[Sequence[object]], session_id: str) -> float | None:

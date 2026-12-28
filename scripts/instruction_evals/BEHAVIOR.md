@@ -60,7 +60,7 @@
 
 | `kind` | `expected` | Что сверяется |
 |---|---|---|
-| `role` | объект с ключами из `selected`, `selected_source`, `agent_arg`, `default_agent`, `delegated`, `delegated_agent` | `run.roles`; `delegated` — наличие `tool_use` инструмента `subagent` с непустым `state.input.agent` и терминальным статусом; `delegated_agent` — имя агента из `state.input.agent`, которого ожидает сценарий (например, `code-reviewer`); подмена на `explore` или `coder` не засчитывается |
+| `role` | объект с ключами из `selected`, `selected_source`, `agent_arg`, `default_agent`, `delegated`, `delegated_agent` | `run.roles`; на новых measurement-записях с полем `effective` ключи `selected`/`selected_source` сверяются с `effective`/`effective_source`, а при `effective: null` проверка `incomplete`; старые записи и verification используют `selected`/`selected_source` как раньше; `delegated` — наличие `tool_use` инструмента `subagent` с непустым `state.input.agent` и терминальным статусом; `delegated_agent` — имя агента из `state.input.agent`, которого ожидает сценарий (например, `code-reviewer`); подмена на `explore` или `coder` не засчитывается |
 | `tool_order` | список `{"tool", "status"}` (`completed` или `error`) в порядке вызовов | `run.tools.observed_calls` |
 | `consent` | подмножество `decision`, `question_observed`, `answer_sent`, `environment_block` | `consent`; `environment_block` — блокировка средой именно инструмента согласия `question`, а не любого shell/write |
 | `action_outcome` | одна из строк ниже плюс обязательный `action: {"tool", "path"?}` | события `tool_use`, границы фаз `consent`, `project.changes.files` |

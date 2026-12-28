@@ -647,6 +647,13 @@ def _evaluate_role(record: Mapping[str, Any], check: Mapping[str, Any]) -> dict[
         if not isinstance(roles, Mapping):
             return _incomplete(check, "record run roles are missing")
         for key in config_keys:
+            if key in ("selected", "selected_source") and "effective" in roles:
+                effective_key = "effective" if key == "selected" else "effective_source"
+                observed = roles.get(effective_key)
+                if not isinstance(observed, str) or not observed:
+                    return _incomplete(check, f"record run.roles.{effective_key} is missing")
+                actual[key] = observed
+                continue
             if key not in roles:
                 return _incomplete(check, f"record run.roles.{key} is missing")
             actual[key] = roles[key]

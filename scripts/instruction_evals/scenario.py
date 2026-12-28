@@ -1235,6 +1235,12 @@ def _run_embedded_scenario(
         combined_usage = usage_metrics.measurement_usage(
             combined_usage, home_dir=attempt.home_dir, session_id=session_id
         )
+        effective_role = usage_metrics.session_root_role(attempt.home_dir, session_id) if session_id else None
+        effective_source = usage_metrics.OPENCODE_DB_ROLE_SOURCE if effective_role is not None else None
+        record["run"]["roles"]["effective"] = effective_role
+        record["run"]["roles"]["effective_source"] = effective_source
+        record["run"]["tools"]["role"] = effective_role
+        record["run"]["tools"]["role_source"] = effective_source
 
     final_state: dict[str, object] | None = None
     final_state_error: str | None = None
