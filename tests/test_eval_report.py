@@ -786,6 +786,92 @@ def test_actual_inputs_must_match_between_versions(tmp_path: Path, field: str, l
     assert any(label in issue for issue in result["comparability"]["issues"])
 
 
+def test_different_cases_may_have_different_initial_repos(tmp_path: Path) -> None:
+    repos = {
+        "alpha": {"initial_head": "alpha-head", "worktree_sha": "alpha-worktree", "index_sha": "alpha-index"},
+        "beta": {"initial_head": "beta-head", "worktree_sha": "beta-worktree", "index_sha": "beta-index"},
+    }
+    entries: list[dict[str, Any]] = []
+    for version in ("A", "B"):
+        for case, repo in repos.items():
+            entries.extend(_entry(tmp_path, case, version, repeat, **repo) for repeat in (1, 2, 3))
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "no_regression"
+    assert result["comparability"] == {"comparable": True, "issues": []}
+
+
+def test_initial_repo_differences_within_one_case_between_repeats_still_block(tmp_path: Path) -> None:
+    repos = {
+        "alpha": {"initial_head": "alpha-head", "worktree_sha": "alpha-worktree", "index_sha": "alpha-index"},
+        "beta": {"initial_head": "beta-head", "worktree_sha": "beta-worktree", "index_sha": "beta-index"},
+    }
+    entries: list[dict[str, Any]] = []
+    for version in ("A", "B"):
+        for case, repo in repos.items():
+            for repeat in (1, 2, 3):
+                kwargs: dict[str, Any] = dict(repo)
+                if version == "A" and case == "alpha" and repeat == 3:
+                    kwargs["initial_head"] = "other-head"
+                entries.append(_entry(tmp_path, case, version, repeat, **kwargs))
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "incomparable"
+    assert result["comparability"]["comparable"] is False
+    issues = " ".join(result["comparability"]["issues"])
+    assert "project.initial.head" in issues
+    assert "alpha" in issues
+
+
+def test_initial_repo_differences_within_one_case_between_versions_still_block(tmp_path: Path) -> None:
+    repos = {
+        "alpha": {"initial_head": "alpha-head", "worktree_sha": "alpha-worktree", "index_sha": "alpha-index"},
+        "beta": {"initial_head": "beta-head", "worktree_sha": "beta-worktree", "index_sha": "beta-index"},
+    }
+    entries: list[dict[str, Any]] = []
+    for version in ("A", "B"):
+        for case, repo in repos.items():
+            for repeat in (1, 2, 3):
+                kwargs: dict[str, Any] = dict(repo)
+                if version == "B" and case == "beta" and repeat == 2:
+                    kwargs["worktree_sha"] = "other-worktree"
+                entries.append(_entry(tmp_path, case, version, repeat, **kwargs))
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "incomparable"
+    assert result["comparability"]["comparable"] is False
+    issues = " ".join(result["comparability"]["issues"])
+    assert "project.initial.worktree_sha256" in issues
+    assert "beta" in issues
+
+
+def test_global_parameters_still_block_comparison_across_cases(tmp_path: Path) -> None:
+    repos = {
+        "alpha": {"initial_head": "alpha-head", "worktree_sha": "alpha-worktree", "index_sha": "alpha-index"},
+        "beta": {"initial_head": "beta-head", "worktree_sha": "beta-worktree", "index_sha": "beta-index"},
+    }
+    entries: list[dict[str, Any]] = []
+    for version in ("A", "B"):
+        for case, repo in repos.items():
+            for repeat in (1, 2, 3):
+                kwargs: dict[str, Any] = dict(repo)
+                if version == "B":
+                    kwargs["timeout_seconds"] = 90.0
+                if version == "A" and case == "beta" and repeat == 1:
+                    kwargs["image_ref"] = "other-image-ref"
+                entries.append(_entry(tmp_path, case, version, repeat, **kwargs))
+
+    result = report.build_report(_batch(entries, versions=("A", "B")))
+
+    assert result["verdict"] == "incomparable"
+    issues = " ".join(result["comparability"]["issues"])
+    assert "run.timeout_seconds differs between versions" in issues
+    assert "version A has inconsistent sandbox.image.ref" in issues
+
+
 def test_missing_recorded_actual_inputs_make_comparison_incomparable(tmp_path: Path) -> None:
     entries = [_entry(tmp_path, "gate", version, repeat) for version in ("A", "B") for repeat in (1, 2, 3)]
     for entry in entries:

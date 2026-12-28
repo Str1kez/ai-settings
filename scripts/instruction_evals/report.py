@@ -41,10 +41,15 @@ CHANGED_TARGET_RULES = "rules"
 CHANGED_TARGET_SKILL_PREFIX = "skill:"
 CHANGED_TARGET_AGENT_PREFIX = "agent:"
 _TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_ACTUAL_INPUT_FIELDS = (
+# Each scenario starts from its own test-repository fixture, so the initial
+# Git state is compared within a case; sandbox and run settings are shared by
+# the whole batch.
+_CASE_ACTUAL_INPUT_FIELDS = (
     ("project.initial.head", "record_initial_head"),
     ("project.initial.worktree_sha256", "record_initial_worktree_sha256"),
     ("project.initial.index_sha256", "record_initial_index_sha256"),
+)
+_GLOBAL_ACTUAL_INPUT_FIELDS = (
     ("sandbox.image.id", "record_image_id"),
     ("sandbox.image.ref", "record_image_ref"),
     ("run.timeout_seconds", "record_timeout_seconds"),
@@ -712,12 +717,12 @@ def _comparability(
             ("record kind", "kind"),
             ("rules sha256", "record_rules_sha256"),
             ("profile snapshot digest", "record_profile_snapshot_digest"),
-            *_ACTUAL_INPUT_FIELDS,
+            *_GLOBAL_ACTUAL_INPUT_FIELDS,
         ):
             values = sorted({str(attempt[key]) for attempt in records if attempt.get(key) is not None})
             if len(values) > 1:
                 issues.append(f"version {version} has inconsistent {label}: {', '.join(values)}")
-        for label, key in _ACTUAL_INPUT_FIELDS:
+        for label, key in _GLOBAL_ACTUAL_INPUT_FIELDS:
             if records and not any(attempt.get(key) is not None for attempt in records):
                 issues.append(f"version {version} has no recorded {label}")
     for label, key in (
@@ -739,7 +744,7 @@ def _comparability(
                 if key == "record_profile_snapshot_digest" and changed_targets:
                     continue
                 issues.append(f"{label} differs between versions: A={a_value!r} B={b_value!r}")
-    for label, key in _ACTUAL_INPUT_FIELDS:
+    for label, key in _GLOBAL_ACTUAL_INPUT_FIELDS:
         actual_by_version: dict[str, set[str]] = {}
         for version in VERSIONS:
             actual_by_version[version] = {
@@ -759,6 +764,10 @@ def _comparability(
         scenario_ids: dict[str, set[str]] = {VERSION_A: set(), VERSION_B: set()}
         user_responses: dict[str, set[str]] = {VERSION_A: set(), VERSION_B: set()}
         agents: dict[str, set[str]] = {VERSION_A: set(), VERSION_B: set()}
+        loaded_by_version: dict[str, list[Mapping[str, Any]]] = {VERSION_A: [], VERSION_B: []}
+        case_values: dict[str, dict[str, set[str]]] = {
+            key: {VERSION_A: set(), VERSION_B: set()} for _, key in _CASE_ACTUAL_INPUT_FIELDS
+        }
         for attempt in attempts:
             if attempt["case_id"] != case_id:
                 continue
@@ -772,6 +781,12 @@ def _comparability(
                 user_responses.setdefault(version, set()).add(str(attempt["user_response_key"]))
             if attempt["agent_arg"]:
                 agents.setdefault(version, set()).add(str(attempt["agent_arg"]))
+            if attempt["record_loaded"]:
+                loaded_by_version.setdefault(version, []).append(attempt)
+                for _, key in _CASE_ACTUAL_INPUT_FIELDS:
+                    value = attempt.get(key)
+                    if value is not None:
+                        case_values[key].setdefault(version, set()).add(str(value))
         a_repeats = sorted(repeats_by_version.get(VERSION_A, set()))
         b_repeats = sorted(repeats_by_version.get(VERSION_B, set()))
         if a_repeats != b_repeats:
@@ -796,6 +811,24 @@ def _comparability(
                 f"agent differs for case {case_id}: "
                 f"A={sorted(agents.get(VERSION_A, set()))} B={sorted(agents.get(VERSION_B, set()))}"
             )
+        for label, key in _CASE_ACTUAL_INPUT_FIELDS:
+            values_by_version = case_values[key]
+            for version in VERSIONS:
+                case_field_values = values_by_version.get(version, set())
+                if len(case_field_values) > 1:
+                    issues.append(
+                        f"version {version} has inconsistent {label} for case {case_id}: "
+                        f"{', '.join(sorted(case_field_values))}"
+                    )
+                if loaded_by_version.get(version) and not case_field_values:
+                    issues.append(f"version {version} has no recorded {label} for case {case_id}")
+            a_values = values_by_version.get(VERSION_A, set())
+            b_values = values_by_version.get(VERSION_B, set())
+            if len(a_values) == 1 and len(b_values) == 1 and a_values != b_values:
+                issues.append(
+                    f"{label} differs between versions for case {case_id}: "
+                    f"A={next(iter(a_values))!r} B={next(iter(b_values))!r}"
+                )
     result: dict[str, Any] = {"comparable": not issues, "issues": issues}
     if changed_targets:
         result["changed_targets"] = _changed_targets_proof(attempts, changed_targets, issues)
