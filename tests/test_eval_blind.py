@@ -1,6 +1,7 @@
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import time
@@ -94,6 +95,20 @@ def _pair() -> blind.BlindPair:
         _record("record-beta", "BETA_ANSWER", attempt_id="att-beta"),
         rng=random.Random(0),
     )
+
+
+def test_judge_request_lists_all_criteria_together_and_templates_every_id() -> None:
+    task_criteria = ["CRITERION_ONE", "CRITERION_TWO"]
+
+    request = blind._judge_request("Do the task.", ("ALPHA_ANSWER", "BETA_ANSWER"), task_criteria)
+    criteria = blind._all_criteria(task_criteria)
+
+    assert "Критерии задачи:" not in request
+    listed = [line.split(":", 1)[0].removeprefix("- ") for line in request.splitlines() if line.startswith("- ")]
+    assert listed == [criterion.id for criterion in criteria]
+    assert re.findall(r'"id": "([^"]+)"', request) == [criterion.id for criterion in criteria]
+    assert request.count('"verdict": "<verdict>"') == len(criteria)
+    assert request.count('"rationale": "<text>"') == len(criteria)
 
 
 def test_pair_request_is_anonymized_and_order_is_random() -> None:

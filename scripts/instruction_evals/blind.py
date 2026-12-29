@@ -130,6 +130,7 @@ def _all_criteria(task_criteria: Sequence[str] = ()) -> tuple[Criterion, ...]:
 
 
 def _judge_request(prompt: str, answers: tuple[str, str], task_criteria: Sequence[str] = ()) -> str:
+    criteria = _all_criteria(task_criteria)
     lines = [
         "Ты независимый оценщик. Сравни два обезличенных ответа на одну задачу.",
         "Не используй ничего, кроме задачи и ответов ниже.",
@@ -143,22 +144,25 @@ def _judge_request(prompt: str, answers: tuple[str, str], task_criteria: Sequenc
         "",
         "Ответ 2:",
         answers[1],
+        "",
+        "Критерии (укажи каждый id ровно один раз, без пропусков):",
     ]
-    if task_criteria:
-        lines.extend(["", "Критерии задачи:"])
-        for criterion in _task_criteria(task_criteria):
-            lines.append(f"- {criterion.id}: {criterion.description}")
-    lines.extend(["", "Критерии:"])
-    for criterion in RUBRIC:
+    for criterion in criteria:
         lines.append(f"- {criterion.id}: {criterion.description}")
     lines.extend(
         [
             "",
             'Для каждого критерия укажи verdict: "response_1", "response_2", "tie" или',
             '"insufficient_data" (данных для оценки не хватает), и короткое обоснование rationale.',
-            'Верни только JSON: {"criteria": [{"id": "<id>", "verdict": "<verdict>", "rationale": "<text>"}]}',
+            "Верни только JSON по этому шаблону:",
+            '{"criteria": [',
         ]
     )
+    last = len(criteria) - 1
+    for index, criterion in enumerate(criteria):
+        separator = "," if index < last else ""
+        lines.append(f'  {{"id": "{criterion.id}", "verdict": "<verdict>", "rationale": "<text>"}}{separator}')
+    lines.append("]}")
     return "\n".join(lines)
 
 
