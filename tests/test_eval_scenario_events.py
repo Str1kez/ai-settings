@@ -77,7 +77,7 @@ def _part(part_type: str, session_id: str, **fields: object) -> dict[str, object
     return {"id": "prt_1", "sessionID": session_id, "messageID": "msg_1", "type": part_type, **fields}
 
 
-def _step_start(session_id: str = "ses_events", message_id: str = "msg_1") -> dict[str, object]:
+def _step_start(session_id: str = "ses_events", message_id: object = "msg_1") -> dict[str, object]:
     return _event("step_start", session_id, _part("step-start", session_id, messageID=message_id))
 
 
@@ -85,7 +85,9 @@ def _text(session_id: str = "ses_events", text: str = "EVAL-STUB-OK") -> dict[st
     return _event("text", session_id, _part("text", session_id, text=text))
 
 
-def _step_finish(session_id: str = "ses_events", reason: str = "stop", message_id: str = "msg_1") -> dict[str, object]:
+def _step_finish(
+    session_id: str = "ses_events", reason: str = "stop", message_id: object = "msg_1"
+) -> dict[str, object]:
     return _event(
         "step_finish",
         session_id,
@@ -451,8 +453,12 @@ def _resume_events() -> list[dict[str, object]]:
     ]
 
 
+def _message(message_id: str, kind: str, seq: int, data: dict[str, object]) -> tuple[str, str, int, dict[str, object]]:
+    return (message_id, kind, seq, data)
+
+
 def _subagent_message(message_id: str, seq: int) -> tuple[str, str, int, dict[str, object]]:
-    return (
+    return _message(
         message_id,
         "synthetic",
         seq,
@@ -460,22 +466,27 @@ def _subagent_message(message_id: str, seq: int) -> tuple[str, str, int, dict[st
     )
 
 
+def _resume_runtime(
+    messages: list[tuple[str, str, int, dict[str, object]]],
+    parent_id: str | None = None,
+) -> _EventsRuntime:
+    def write_db(spec: RunSpec) -> None:
+        home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
+        _write_resume_db(home, "ses_events", messages, parent_id=parent_id)
+
+    return _EventsRuntime(ContainerResult(0, _stdout(_resume_events()), "", 0.01), on_run=write_db)
+
+
 def test_stop_without_background_wait_resumes_when_root_session_proves_completed_subagent(
     tmp_path: Path,
 ) -> None:
-    messages: list[tuple[str, str, int, dict[str, object]]] = [
-        ("msg_a", "assistant", 10, {"agent": "build"}),
+    messages = [
+        _message("msg_a", "assistant", 10, {"agent": "build"}),
         _subagent_message("msg_synthetic", 20),
-        ("msg_b", "assistant", 30, {"agent": "build"}),
+        _message("msg_b", "assistant", 30, {"agent": "build"}),
     ]
 
-    def write_db(spec: RunSpec) -> None:
-        home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
-        _write_resume_db(home, "ses_events", messages)
-
-    runtime = _EventsRuntime(ContainerResult(0, _stdout(_resume_events()), "", 0.01), on_run=write_db)
-
-    record = _run(tmp_path, runtime)
+    record = _run(tmp_path, _resume_runtime(messages))
 
     assert record["status"] == "success"
 
@@ -485,25 +496,34 @@ def test_stop_without_background_wait_resumes_when_root_session_proves_completed
     [
         (
             [
-                ("msg_a", "assistant", 10, {"agent": "build"}),
-                ("msg_b", "assistant", 30, {"agent": "build"}),
+                _message("msg_a", "assistant", 10, {"agent": "build"}),
+                _message("msg_b", "assistant", 30, {"agent": "build"}),
             ],
             None,
         ),
         (
             [
-                ("msg_a", "assistant", 10, {"agent": "build"}),
+                _message("msg_a", "assistant", 10, {"agent": "build"}),
                 _subagent_message("msg_synthetic", 20),
-                ("msg_other", "assistant", 30, {"agent": "build"}),
-                ("msg_b", "assistant", 40, {"agent": "build"}),
+                _message("msg_other", "assistant", 30, {"agent": "build"}),
+                _message("msg_b", "assistant", 40, {"agent": "build"}),
             ],
             None,
         ),
         (
             [
-                ("msg_a", "assistant", 10, {"agent": "build"}),
+                _message("msg_a", "assistant", 10, {"agent": "build"}),
+                _message("msg_user", "user", 15, {"text": "user message"}),
                 _subagent_message("msg_synthetic", 20),
-                ("msg_b", "assistant", 30, {"agent": "build"}),
+                _message("msg_b", "assistant", 30, {"agent": "build"}),
+            ],
+            None,
+        ),
+        (
+            [
+                _message("msg_a", "assistant", 10, {"agent": "build"}),
+                _subagent_message("msg_synthetic", 20),
+                _message("msg_b", "assistant", 30, {"agent": "build"}),
             ],
             "ses_parent",
         ),
@@ -514,11 +534,29 @@ def test_stop_without_background_wait_stays_lost_without_root_session_proof(
     messages: list[tuple[str, str, int, dict[str, object]]],
     parent_id: str | None,
 ) -> None:
-    def write_db(spec: RunSpec) -> None:
-        home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
-        _write_resume_db(home, "ses_events", messages, parent_id=parent_id)
+    record = _run(tmp_path, _resume_runtime(messages, parent_id=parent_id))
 
-    runtime = _EventsRuntime(ContainerResult(0, _stdout(_resume_events()), "", 0.01), on_run=write_db)
+    assert record["status"] == "events_lost"
+
+
+@pytest.mark.parametrize(
+    ("stop_message_id", "next_message_id"),
+    [([], "msg_b"), ("msg_a", {})],
+)
+def test_non_string_message_ids_stay_lost(
+    tmp_path: Path,
+    stop_message_id: object,
+    next_message_id: object,
+) -> None:
+    events = [
+        _step_start(message_id="msg_a"),
+        _text(),
+        _step_finish(message_id=stop_message_id),
+        _step_start(message_id=next_message_id),
+        _text(),
+        _step_finish(message_id="msg_b"),
+    ]
+    runtime = _EventsRuntime(ContainerResult(0, _stdout(events), "", 0.01))
 
     record = _run(tmp_path, runtime)
 

@@ -714,8 +714,10 @@ def _validate_session_events(
             next_message_id = next_part.get("messageID") if isinstance(next_part, dict) else None
             proven = (
                 event_type == "step_start"
-                and stop_message_id is not None
-                and next_message_id is not None
+                and isinstance(stop_message_id, str)
+                and stop_message_id != ""
+                and isinstance(next_message_id, str)
+                and next_message_id != ""
                 and (stop_message_id, next_message_id) in resume_pairs
             )
             if not proven:

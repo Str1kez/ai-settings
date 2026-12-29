@@ -129,6 +129,9 @@ def session_subagent_resumes(home_dir: Path, session_id: str) -> frozenset[tuple
     db_path = local_opencode_db_path(home_dir)
     if db_path is None:
         return frozenset()
+    pairs: set[tuple[str, str]] = set()
+    before: str | None = None
+    resumed = False
     try:
         with closing(sqlite3.connect("file:" + quote(str(db_path)) + "?mode=ro", uri=True)) as db:
             db.execute("PRAGMA query_only = ON")
@@ -136,26 +139,26 @@ def session_subagent_resumes(home_dir: Path, session_id: str) -> frozenset[tuple
             if root is None or root[0] is not None:
                 return frozenset()
             rows = db.execute(
-                "SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq",
+                "SELECT id, type, CASE WHEN type = 'synthetic' THEN data END "
+                "FROM session_message WHERE session_id = ? ORDER BY seq",
                 (session_id,),
-            ).fetchall()
+            )
+            for row_id, row_type, raw in rows:
+                if row_type == "user":
+                    before, resumed = None, False
+                elif row_type == "synthetic" and isinstance(raw, str):
+                    try:
+                        meta = json.loads(raw).get("metadata", {})
+                    except (AttributeError, ValueError):
+                        continue
+                    if isinstance(meta, dict) and (meta.get("source"), meta.get("state")) == ("subagent", "completed"):
+                        resumed = True
+                elif row_type == "assistant" and isinstance(row_id, str) and row_id:
+                    if resumed and before is not None:
+                        pairs.add((before, row_id))
+                    before, resumed = row_id, False
     except sqlite3.Error:
         return frozenset()
-    pairs: set[tuple[str, str]] = set()
-    before: str | None = None
-    resumed = False
-    for row_id, row_type, raw in rows:
-        if row_type == "synthetic" and isinstance(raw, str):
-            try:
-                meta = json.loads(raw).get("metadata", {})
-            except (AttributeError, ValueError):
-                continue
-            if isinstance(meta, dict) and (meta.get("source"), meta.get("state")) == ("subagent", "completed"):
-                resumed = True
-        elif row_type == "assistant" and isinstance(row_id, str) and row_id:
-            if resumed and before is not None:
-                pairs.add((before, row_id))
-            before, resumed = row_id, False
     return frozenset(pairs)
 
 
