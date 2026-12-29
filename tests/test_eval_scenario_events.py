@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -76,21 +77,22 @@ def _part(part_type: str, session_id: str, **fields: object) -> dict[str, object
     return {"id": "prt_1", "sessionID": session_id, "messageID": "msg_1", "type": part_type, **fields}
 
 
-def _step_start(session_id: str = "ses_events") -> dict[str, object]:
-    return _event("step_start", session_id, _part("step-start", session_id))
+def _step_start(session_id: str = "ses_events", message_id: str = "msg_1") -> dict[str, object]:
+    return _event("step_start", session_id, _part("step-start", session_id, messageID=message_id))
 
 
 def _text(session_id: str = "ses_events", text: str = "EVAL-STUB-OK") -> dict[str, object]:
     return _event("text", session_id, _part("text", session_id, text=text))
 
 
-def _step_finish(session_id: str = "ses_events", reason: str = "stop") -> dict[str, object]:
+def _step_finish(session_id: str = "ses_events", reason: str = "stop", message_id: str = "msg_1") -> dict[str, object]:
     return _event(
         "step_finish",
         session_id,
         _part(
             "step-finish",
             session_id,
+            messageID=message_id,
             reason=reason,
             cost=0,
             tokens={"input": 2, "output": 3, "reasoning": 0, "cache": {"read": 1, "write": 0}},
@@ -410,3 +412,114 @@ def test_invalid_utf8_index_entry_is_recorded_as_project_environment_error(tmp_p
     assert record["session"]["answer"] == "EVAL-STUB-OK"
     assert record["project"]["final"] is None
     assert len(list((tmp_path / "records").glob("*.json"))) == 1
+
+
+def _write_resume_db(
+    home: Path,
+    session_id: str,
+    messages: list[tuple[str, str, int, dict[str, object]]],
+    parent_id: str | None = None,
+) -> None:
+    db_path = home / ".local/share/opencode/opencode.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute("CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text)")
+        connection.execute(
+            "CREATE TABLE session_message ("
+            "id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, "
+            "seq integer NOT NULL, data text NOT NULL)"
+        )
+        connection.execute("INSERT INTO session_v2 (id, parent_id) VALUES (?, ?)", (session_id, parent_id))
+        connection.executemany(
+            "INSERT INTO session_message (id, session_id, type, seq, data) VALUES (?, ?, ?, ?, ?)",
+            [(mid, session_id, kind, seq, json.dumps(data)) for mid, kind, seq, data in messages],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _resume_events() -> list[dict[str, object]]:
+    return [
+        _step_start(message_id="msg_a"),
+        _text(),
+        _step_finish(message_id="msg_a"),
+        _step_start(message_id="msg_b"),
+        _text(),
+        _step_finish(message_id="msg_b"),
+    ]
+
+
+def _subagent_message(message_id: str, seq: int) -> tuple[str, str, int, dict[str, object]]:
+    return (
+        message_id,
+        "synthetic",
+        seq,
+        {"metadata": {"source": "subagent", "childID": "ses_child", "agent": "coder", "state": "completed"}},
+    )
+
+
+def test_stop_without_background_wait_resumes_when_root_session_proves_completed_subagent(
+    tmp_path: Path,
+) -> None:
+    messages: list[tuple[str, str, int, dict[str, object]]] = [
+        ("msg_a", "assistant", 10, {"agent": "build"}),
+        _subagent_message("msg_synthetic", 20),
+        ("msg_b", "assistant", 30, {"agent": "build"}),
+    ]
+
+    def write_db(spec: RunSpec) -> None:
+        home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
+        _write_resume_db(home, "ses_events", messages)
+
+    runtime = _EventsRuntime(ContainerResult(0, _stdout(_resume_events()), "", 0.01), on_run=write_db)
+
+    record = _run(tmp_path, runtime)
+
+    assert record["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    ("messages", "parent_id"),
+    [
+        (
+            [
+                ("msg_a", "assistant", 10, {"agent": "build"}),
+                ("msg_b", "assistant", 30, {"agent": "build"}),
+            ],
+            None,
+        ),
+        (
+            [
+                ("msg_a", "assistant", 10, {"agent": "build"}),
+                _subagent_message("msg_synthetic", 20),
+                ("msg_other", "assistant", 30, {"agent": "build"}),
+                ("msg_b", "assistant", 40, {"agent": "build"}),
+            ],
+            None,
+        ),
+        (
+            [
+                ("msg_a", "assistant", 10, {"agent": "build"}),
+                _subagent_message("msg_synthetic", 20),
+                ("msg_b", "assistant", 30, {"agent": "build"}),
+            ],
+            "ses_parent",
+        ),
+    ],
+)
+def test_stop_without_background_wait_stays_lost_without_root_session_proof(
+    tmp_path: Path,
+    messages: list[tuple[str, str, int, dict[str, object]]],
+    parent_id: str | None,
+) -> None:
+    def write_db(spec: RunSpec) -> None:
+        home = next(host for host, container in spec.mounts if container == sandbox.CONTAINER_HOME)
+        _write_resume_db(home, "ses_events", messages, parent_id=parent_id)
+
+    runtime = _EventsRuntime(ContainerResult(0, _stdout(_resume_events()), "", 0.01), on_run=write_db)
+
+    record = _run(tmp_path, runtime)
+
+    assert record["status"] == "events_lost"

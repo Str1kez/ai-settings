@@ -671,18 +671,22 @@ def _event_session_id(event: Mapping[str, Any]) -> tuple[str | None, str | None]
     return top_id or part_id, None
 
 
-def _validate_session_events(events: Sequence[Mapping[str, Any]]) -> tuple[str | None, list[str]]:
+def _validate_session_events(
+    events: Sequence[Mapping[str, Any]], *, home_dir: Path | None = None
+) -> tuple[str | None, list[str]]:
     """Check the OpenCode 2.6.7 JSONL stream for balanced steps and a final stop.
 
     A step may finish with ``stop`` before the stream ends only when OpenCode
     pauses with ``background_wait`` and resumes with the next ``step_start``;
-    any other tail after a stop is invalid.
+    otherwise a resume requires a root-session synthetic subagent proof.
     """
     issues: list[str] = []
     session_id: str | None = None
     step_open = False
     final_stop = False
     awaiting: str | None = None
+    stop_message_id: str | None = None
+    resume_pairs: frozenset[tuple[str, str]] = frozenset()
     last_index = len(events) - 1
 
     def add(issue: str) -> None:
@@ -704,7 +708,18 @@ def _validate_session_events(events: Sequence[Mapping[str, Any]]) -> tuple[str |
             if event_type == "background_wait":
                 awaiting = "step_start"
                 continue
-            add("session event stream continues after a stop event")
+            if not resume_pairs and home_dir is not None and session_id is not None:
+                resume_pairs = usage_metrics.session_subagent_resumes(home_dir, session_id)
+            next_part = event.get("part")
+            next_message_id = next_part.get("messageID") if isinstance(next_part, dict) else None
+            proven = (
+                event_type == "step_start"
+                and stop_message_id is not None
+                and next_message_id is not None
+                and (stop_message_id, next_message_id) in resume_pairs
+            )
+            if not proven:
+                add("session event stream continues after a stop event")
             awaiting = None
         elif awaiting == "step_start":
             awaiting = None
@@ -736,6 +751,8 @@ def _validate_session_events(events: Sequence[Mapping[str, Any]]) -> tuple[str |
                         final_stop = True
                     else:
                         awaiting = "background_wait"
+                        stop_part = event.get("part")
+                        stop_message_id = stop_part.get("messageID") if isinstance(stop_part, dict) else None
     if step_open:
         add("step_start event has no matching step_finish event")
     if awaiting is not None:
@@ -745,7 +762,7 @@ def _validate_session_events(events: Sequence[Mapping[str, Any]]) -> tuple[str |
     return session_id, issues
 
 
-def _parse_session(stdout: str) -> ParsedSession:
+def _parse_session(stdout: str, *, home_dir: Path | None = None) -> ParsedSession:
     events: list[dict[str, Any]] = []
     unparsed: list[str] = []
     for line in stdout.splitlines():
@@ -761,7 +778,7 @@ def _parse_session(stdout: str) -> ParsedSession:
             unparsed.append(line)
             continue
         events.append(payload)
-    session_id, event_issues = _validate_session_events(events)
+    session_id, event_issues = _validate_session_events(events, home_dir=home_dir)
     texts: list[str] = []
     usage_found = False
     total_cost = 0.0
@@ -1173,7 +1190,7 @@ def _run_embedded_scenario(
     phase_status: tuple[str, str, list[tuple[str, str]]] | None = None
     first_session: ParsedSession | None = None
     if result is not None:
-        first_session = _parse_session(result.stdout)
+        first_session = _parse_session(result.stdout, home_dir=attempt.home_dir)
         session_id = first_session.session_id
         collect_session(first_session, result)
         phase_status = _phase_status(first_session, result.returncode)
@@ -1218,7 +1235,7 @@ def _run_embedded_scenario(
                 record["status_reason"] = "container follow-up failed"
                 _record_error(record, "followup", str(exc))
             else:
-                followup_session = _parse_session(followup_result.stdout)
+                followup_session = _parse_session(followup_result.stdout, home_dir=attempt.home_dir)
                 followup_event_index = len(events)
                 collect_session(followup_session, followup_result)
                 followup_phase = _phase_status(followup_session, followup_result.returncode, followup=True)
