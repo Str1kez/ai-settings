@@ -1687,6 +1687,7 @@ class Sandbox:
         *,
         host_home: Path | None = None,
         opencode: str = "opencode",
+        allow_edits: bool = True,
     ) -> ProfileSnapshot:
         pin = self.pin()
         host_version = host_opencode_version(opencode)
@@ -1700,6 +1701,7 @@ class Sandbox:
             host_home=host_home,
             base_profile=load_base_profile(self.container_dir),
             opencode_version=host_version,
+            allow_edits=allow_edits,
         )
 
     def _build_args(self, pin: OpencodePin, container_sha: str) -> dict[str, str]:
@@ -1883,6 +1885,12 @@ def _parser() -> argparse.ArgumentParser:
     snapshot.add_argument("--out", required=True, type=Path, help="new or empty snapshot directory outside Git")
     snapshot.add_argument("--home", type=Path, default=None, help="host home directory (defaults to $HOME)")
     snapshot.add_argument("--opencode", default="opencode", help="host OpenCode executable")
+    snapshot.add_argument(
+        "--allow-edits",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="allow edit * in fresh snapshots before explicit deny rules (default); --no-allow-edits keeps host ask",
+    )
     update_pin = subcommands.add_parser(
         "update-pin",
         aliases=["sync-pin"],
@@ -1942,6 +1950,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.out,
                 host_home=args.home,
                 opencode=args.opencode,
+                allow_edits=args.allow_edits,
             )
             print(
                 json.dumps(

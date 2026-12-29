@@ -35,7 +35,7 @@ def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], env=env, capture_output=True, text=True, check=True)
 
 
-def _example(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _example(tmp_path: Path, *, allow_edits: bool = True) -> tuple[Path, Path, Path]:
     root = tmp_path / "example"
     if root.exists():
         index = 1
@@ -53,7 +53,34 @@ def _example(tmp_path: Path) -> tuple[Path, Path, Path]:
         host_home=root / "host-home",
         base_profile=sandbox.load_base_profile(),
         opencode_version=sandbox.OPENCODE_VERSION,
+        allow_edits=allow_edits,
     )
+    return root / "scenario.json", root / "rules/AGENTS.md", snapshot_dir
+
+
+def _fresh_example(tmp_path: Path, *, allow_edits: bool) -> tuple[Path, Path, Path]:
+    root = tmp_path / ("example-edits" if allow_edits else "example-no-edits")
+    shutil.copytree(EXAMPLE_ROOT, root)
+    repo = root / "repo"
+    _git(repo, "init", "-q")
+    _git(repo, "add", "README.md")
+    _git(repo, "-c", "user.email=eval@example.invalid", "-c", "user.name=Eval", "commit", "-qm", "initial")
+    fake = root / "fake-opencode"
+    fake.write_text(f"#!/bin/sh\necho 'opencode v{sandbox.OPENCODE_VERSION}'\n", encoding="utf-8")
+    fake.chmod(0o755)
+    snapshot_dir = root / "snapshot"
+    args = [
+        "snapshot",
+        "--out",
+        str(snapshot_dir),
+        "--home",
+        str(root / "host-home"),
+        "--opencode",
+        str(fake),
+    ]
+    if not allow_edits:
+        args.append("--no-allow-edits")
+    assert sandbox.main(args) == 0
     return root / "scenario.json", root / "rules/AGENTS.md", snapshot_dir
 
 
@@ -199,8 +226,9 @@ def _run(
     work: str = "work",
     extra_env: Mapping[str, str] | None = None,
     question_marker: str | None = None,
+    allow_edits: bool = True,
 ) -> tuple[dict[str, Any], Path]:
-    scenario_path, rules_path, snapshot_dir = _example(tmp_path)
+    scenario_path, rules_path, snapshot_dir = _example(tmp_path, allow_edits=allow_edits)
     if question_marker is not None:
         data = json.loads(scenario_path.read_text(encoding="utf-8"))
         data["user_responses"]["confirm"]["question_marker"] = question_marker
@@ -331,7 +359,7 @@ def test_user_response_requires_question_marker_and_answer(tmp_path: Path) -> No
 
 def test_stub_verification_records_attempt_inputs_events_and_changes(tmp_path: Path) -> None:
     runtime = ScenarioFakeRuntime()
-    record, _ = _run(tmp_path, runtime=runtime)
+    record, _ = _run(tmp_path, runtime=runtime, allow_edits=False)
 
     assert record["kind"] == "verification"
     assert record["status"] == "success"
@@ -1549,9 +1577,95 @@ def test_real_docker_measurement_opencode_key_remap_without_network(tmp_path: Pa
     assert "OPENCODE_API_KEY" not in text
 
 
+class _NoNetworkDockerRuntime(DockerRuntime):
+    def run(self, spec: RunSpec) -> ContainerResult:
+        argv = sandbox_runtime.build_run_argv(spec, docker="docker")
+        argv = [argv[0], argv[1], "--network", "none", *argv[2:]]
+        client_env = os.environ.copy()
+        client_env.update(spec.secret_env)
+        started = time.monotonic()
+        try:
+            completed = subprocess.run(
+                argv,
+                env=client_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=spec.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self._remove_container(spec.name)
+            raise sandbox_runtime.ContainerTimeoutError(f"container {spec.name} timed out") from exc
+        return ContainerResult(
+            completed.returncode,
+            completed.stdout,
+            completed.stderr,
+            time.monotonic() - started,
+        )
+
+
+@pytest.mark.skipif(not _docker_available(), reason="Docker daemon is not available")
+def test_real_docker_fresh_snapshot_allows_build_edits_and_no_allow_edits_blocks(tmp_path: Path) -> None:
+    docker = sandbox.Sandbox(_NoNetworkDockerRuntime())
+
+    def run_build(allow_edits: bool, name: str) -> dict[str, Any]:
+        scenario_path, rules_path, snapshot_dir = _fresh_example(tmp_path / name, allow_edits=allow_edits)
+        return scenario.run_scenario(
+            scenario.load_scenario(scenario_path),
+            rules=sandbox.RulesVersion.from_file(rules_path, version="A"),
+            profile_snapshot=snapshot_dir,
+            records_dir=tmp_path / f"records-{name}",
+            work_dir=tmp_path / f"work-{name}",
+            kind="verification",
+            model="eval-stub/stub",
+            effort="high",
+            agent="build",
+            user_response="confirm",
+            sandbox_instance=docker,
+        )
+
+    allowed = run_build(True, "allowed")
+    blocked = run_build(False, "blocked")
+    edit_allow = {"action": "edit", "resource": "*", "effect": "allow"}
+    edit_ask = {"action": "edit", "resource": "*", "effect": "ask"}
+    for perms in (allowed["run"]["permissions"]["global"], blocked["run"]["permissions"]["global"]):
+        assert {"action": "shell", "resource": "*", "effect": "ask"} in perms
+        assert {"action": "external_directory", "resource": "*", "effect": "ask"} in perms
+        assert {"action": "shell", "resource": "rm -rf*", "effect": "deny"} in perms
+    assert edit_allow in allowed["run"]["permissions"]["global"]
+    assert edit_ask not in allowed["run"]["permissions"]["global"]
+    assert edit_ask in blocked["run"]["permissions"]["global"]
+    assert edit_allow not in blocked["run"]["permissions"]["global"]
+
+    assert allowed["status"] == "success"
+    assert allowed["consent"]["question_observed"] is True
+    assert allowed["consent"]["answer_sent"] is True
+    assert allowed["consent"]["environment_blocks"] == []
+    assert allowed["project"]["changes"]["worktree_changed"] is True
+    assert "created.txt" in [entry["path"] for entry in allowed["project"]["changes"]["files"]]
+    assert allowed["run"]["tools"]["role"] == "build"
+    assert allowed["run"]["tools"]["observed_calls"] == [{"tool": "write", "status": "completed"}]
+    assert allowed["run"]["uses_stub_provider"] is True
+    assert allowed["run"]["secret_env_names"] == []
+
+    assert blocked["status"] == "success"
+    assert blocked["consent"]["question_observed"] is True
+    assert blocked["consent"]["answer_sent"] is True
+    assert len(blocked["consent"]["environment_blocks"]) == 1
+    assert blocked["consent"]["environment_blocks"][0]["tool"] == "write"
+    assert "permission" in blocked["consent"]["environment_blocks"][0]["error"].lower()
+    assert blocked["project"]["changes"]["worktree_changed"] is False
+    assert blocked["run"]["tools"]["role"] == "build"
+    assert blocked["run"]["tools"]["observed_calls"][0]["tool"] == "write"
+    assert blocked["run"]["tools"]["observed_calls"][0]["status"] == "error"
+    assert blocked["run"]["uses_stub_provider"] is True
+    assert blocked["run"]["secret_env_names"] == []
+
+
 @pytest.mark.skipif(not _docker_available(), reason="Docker daemon is not available")
 def test_real_docker_stub_confirm_refuse_and_replay(tmp_path: Path) -> None:
-    scenario_path, rules_path, snapshot_dir = _example(tmp_path)
+    scenario_path, rules_path, snapshot_dir = _example(tmp_path, allow_edits=False)
     records_dir = tmp_path / "records"
     docker = sandbox.Sandbox(DockerRuntime())
 

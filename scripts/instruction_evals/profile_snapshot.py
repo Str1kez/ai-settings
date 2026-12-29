@@ -825,6 +825,19 @@ def _merge_permissions(base_permissions: object, host_permissions: list[dict[str
     return merged
 
 
+ALLOW_EDITS_DIFFERENCE = "sandbox edit allowance enabled: edit * allowed before explicit deny rules"
+_EDIT_WILDCARD_ALLOW = {"action": "edit", "resource": "*", "effect": "allow"}
+
+
+def _allow_edit_permissions(host_permissions: list[dict[str, str]]) -> list[dict[str, str]]:
+    remaining = [
+        rule
+        for rule in host_permissions
+        if not (rule["action"] == "edit" and rule["resource"] == "*" and rule["effect"] in {"ask", "allow"})
+    ]
+    return [dict(_EDIT_WILDCARD_ALLOW), *remaining]
+
+
 def _plugin_label(entry: object, privacy: _PrivacyScan) -> tuple[str, bool]:
     package = entry
     if isinstance(entry, Mapping):
@@ -878,6 +891,7 @@ def sanitize_host_config(
     base_profile: Mapping[str, Any],
     allowed_env: frozenset[str],
     host_home: Path,
+    allow_edits: bool = True,
 ) -> tuple[dict[str, Any], list[str], dict[str, object]]:
     if not isinstance(config, Mapping):
         raise ProfileSnapshotError("host OpenCode config must be a JSON object")
@@ -893,6 +907,9 @@ def sanitize_host_config(
             if key in config and config[key] != base_profile[key]:
                 ctx.note(f"sandbox keeps fixed setting: {key}")
     host_permissions = _sanitize_host_permissions(config.get("permissions"), "permissions", ctx)
+    if allow_edits:
+        host_permissions = _allow_edit_permissions(host_permissions)
+        ctx.note(ALLOW_EDITS_DIFFERENCE)
     profile["permissions"] = _merge_permissions(base_profile.get("permissions"), host_permissions)
     for key in _IMPORTED_KEYS:
         if key not in config:
@@ -1394,6 +1411,7 @@ def import_host_profile(
     host_home: Path | None = None,
     base_profile: Mapping[str, Any],
     opencode_version: str,
+    allow_edits: bool = True,
     allowed_env: frozenset[str] = ALLOWED_SECRET_ENV,
 ) -> ProfileSnapshot:
     home = Path(host_home) if host_home is not None else Path.home()
@@ -1419,6 +1437,7 @@ def import_host_profile(
         base_profile=base_profile,
         allowed_env=allowed_env,
         host_home=home,
+        allow_edits=allow_edits,
     )
     validate_snapshot_profile(profile, base_profile=base_profile)
     agents: list[str] = []

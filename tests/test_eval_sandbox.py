@@ -905,6 +905,60 @@ def test_snapshot_cli_confirms_host_version_matches_pin(tmp_path: Path, capsys: 
     assert manifest["opencode_version"] == sandbox.OPENCODE_VERSION
 
 
+def test_snapshot_cli_allows_edits_by_default_and_no_allow_edits_preserves_ask(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = _make_minimal_host_home(tmp_path)
+    config_path = home / ".config/opencode/opencode.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["permissions"] = [{"action": "edit", "resource": "*", "effect": "ask"}]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    fake = _fake_opencode_executable(tmp_path / "opencode-ok", f"opencode v{sandbox.OPENCODE_VERSION}")
+    edit_allow = {"action": "edit", "resource": "*", "effect": "allow"}
+    edit_ask = {"action": "edit", "resource": "*", "effect": "ask"}
+
+    default_out = tmp_path / "snapshot-default"
+    preserved_out = tmp_path / "snapshot-preserved"
+    explicit_out = tmp_path / "snapshot-explicit"
+    assert sandbox.main(["snapshot", "--out", str(default_out), "--home", str(home), "--opencode", str(fake)]) == 0
+    assert (
+        sandbox.main(
+            [
+                "snapshot",
+                "--out",
+                str(preserved_out),
+                "--home",
+                str(home),
+                "--opencode",
+                str(fake),
+                "--no-allow-edits",
+            ]
+        )
+        == 0
+    )
+    assert (
+        sandbox.main(
+            ["snapshot", "--out", str(explicit_out), "--home", str(home), "--opencode", str(fake), "--allow-edits"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    default_profile = json.loads((default_out / "home/.config/opencode/opencode.json").read_text(encoding="utf-8"))
+    explicit_profile = json.loads((explicit_out / "home/.config/opencode/opencode.json").read_text(encoding="utf-8"))
+    preserved_profile = json.loads((preserved_out / "home/.config/opencode/opencode.json").read_text(encoding="utf-8"))
+    assert edit_allow in default_profile["permissions"]
+    assert edit_ask not in default_profile["permissions"]
+    assert explicit_profile == default_profile
+    assert edit_ask in preserved_profile["permissions"]
+    assert edit_allow not in preserved_profile["permissions"]
+    default_manifest = json.loads((default_out / "manifest.json").read_text(encoding="utf-8"))
+    preserved_manifest = json.loads((preserved_out / "manifest.json").read_text(encoding="utf-8"))
+    assert any("edit allowance" in item for item in default_manifest["differences"])
+    assert not any("edit allowance" in item for item in preserved_manifest["differences"])
+    assert default_manifest["digest"] != preserved_manifest["digest"]
+
+
 @pytest.mark.parametrize(
     ("output", "returncode", "needle"),
     [

@@ -160,12 +160,13 @@ def make_host_home(root: Path) -> Path:
     return home
 
 
-def _import_snapshot(host_home: Path, destination: Path) -> ProfileSnapshot:
+def _import_snapshot(host_home: Path, destination: Path, *, allow_edits: bool = True) -> ProfileSnapshot:
     return import_host_profile(
         destination,
         host_home=host_home,
         base_profile=sandbox.load_base_profile(),
         opencode_version=sandbox.OPENCODE_VERSION,
+        allow_edits=allow_edits,
     )
 
 
@@ -378,6 +379,92 @@ def test_import_rejects_host_path_in_agent_and_destination_in_git(tmp_path: Path
     (existing / "file").write_text("x", encoding="utf-8")
     with pytest.raises(ProfileSnapshotError, match="new or empty"):
         _import_snapshot(clean_home, existing)
+
+
+def test_import_allows_wildcard_edits_by_default_and_can_preserve_ask(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "host")
+    _write_host_config(
+        host_home,
+        {
+            "permissions": [
+                {"action": "edit", "resource": "*", "effect": "ask"},
+                {"action": "edit", "resource": "*.env", "effect": "deny"},
+                {"action": "shell", "resource": "git commit *", "effect": "allow"},
+            ],
+            "agents": {
+                "planner": {
+                    "description": "Planner",
+                    "mode": "subagent",
+                    "permissions": [
+                        {"action": "read", "resource": "*", "effect": "allow"},
+                        {"action": "edit", "resource": "*", "effect": "deny"},
+                    ],
+                }
+            },
+        },
+    )
+
+    default = _import_snapshot(host_home, tmp_path / "default")
+    preserved = _import_snapshot(host_home, tmp_path / "preserved", allow_edits=False)
+
+    base = sandbox.load_base_profile()
+    base_ask = [rule for rule in base["permissions"] if rule["effect"] == "ask"]
+    base_deny = [rule for rule in base["permissions"] if rule["effect"] == "deny"]
+    edit_allow = {"action": "edit", "resource": "*", "effect": "allow"}
+    edit_ask = {"action": "edit", "resource": "*", "effect": "ask"}
+    edit_env_deny = {"action": "edit", "resource": "*.env", "effect": "deny"}
+    default_rules = default.profile["permissions"]
+    assert default_rules[: len(base_ask)] == base_ask
+    assert default_rules[-len(base_deny) :] == base_deny
+    assert edit_allow in default_rules
+    assert edit_ask not in default_rules
+    assert default_rules.index(edit_allow) < default_rules.index(edit_env_deny)
+    assert edit_env_deny in default_rules
+    assert {"action": "shell", "resource": "git commit *", "effect": "allow"} in default_rules
+    assert default.profile["agents"]["planner"]["permissions"] == [
+        {"action": "read", "resource": "*", "effect": "allow"},
+        {"action": "edit", "resource": "*", "effect": "deny"},
+    ]
+    assert any("edit allowance" in item for item in default.differences)
+    assert default.digest != preserved.digest
+    assert load_snapshot(default.root, expected_opencode_version=sandbox.OPENCODE_VERSION).digest == default.digest
+
+    preserved_rules = preserved.profile["permissions"]
+    assert edit_ask in preserved_rules
+    assert edit_allow not in preserved_rules
+    assert edit_env_deny in preserved_rules
+    assert preserved.profile["agents"]["planner"]["permissions"] == default.profile["agents"]["planner"]["permissions"]
+    assert not any("edit allowance" in item for item in preserved.differences)
+    assert load_snapshot(preserved.root, expected_opencode_version=sandbox.OPENCODE_VERSION).digest == preserved.digest
+
+
+def test_import_adds_explicit_edit_allow_before_narrow_deny_without_wildcard_ask(tmp_path: Path) -> None:
+    host_home = make_host_home(tmp_path / "host")
+    _write_host_config(
+        host_home,
+        {
+            "permissions": [
+                {"action": "edit", "resource": "*.env", "effect": "deny"},
+                {"action": "shell", "resource": "git commit *", "effect": "allow"},
+            ]
+        },
+    )
+
+    default = _import_snapshot(host_home, tmp_path / "default")
+    preserved = _import_snapshot(host_home, tmp_path / "preserved", allow_edits=False)
+
+    edit_allow = {"action": "edit", "resource": "*", "effect": "allow"}
+    edit_env_deny = {"action": "edit", "resource": "*.env", "effect": "deny"}
+    default_rules = default.profile["permissions"]
+    assert edit_allow in default_rules
+    assert default_rules.index(edit_allow) < default_rules.index(edit_env_deny)
+    assert edit_env_deny in default_rules
+    assert any("edit allowance" in item for item in default.differences)
+
+    preserved_rules = preserved.profile["permissions"]
+    assert edit_allow not in preserved_rules
+    assert edit_env_deny in preserved_rules
+    assert not any("edit allowance" in item for item in preserved.differences)
 
 
 def test_prepare_with_snapshot_uses_fresh_copy_and_verifies_snapshot(tmp_path: Path) -> None:
