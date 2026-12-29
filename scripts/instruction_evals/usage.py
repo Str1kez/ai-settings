@@ -14,7 +14,6 @@ import math
 import sqlite3
 import stat
 from collections.abc import Mapping, Sequence
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -79,17 +78,46 @@ def local_opencode_db_path(home_dir: Path) -> Path | None:
     return current
 
 
-def session_tree_cost(home_dir: Path, session_id: str) -> float | None:
-    db_path = local_opencode_db_path(home_dir)
-    if db_path is None:
-        return None
+def _connect_opencode_db(db_path: Path) -> sqlite3.Connection | None:
+    immutable = True
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = db_path.with_name(db_path.name + suffix)
+        try:
+            info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return None
+        if suffix != "-shm" and info.st_size > 0:
+            immutable = False
     uri = "file:" + quote(str(db_path)) + "?mode=ro"
+    if immutable:
+        # The attempt DB is read after the container exits; without a non-empty
+        # WAL or rollback journal the main file is a complete snapshot, and
+        # immutable=1 avoids macOS SQLite rejecting mode=ro without a -shm file.
+        uri += "&immutable=1"
     try:
         connection = sqlite3.connect(uri, uri=True)
     except sqlite3.Error:
         return None
     try:
         connection.execute("PRAGMA query_only = ON")
+    except sqlite3.Error:
+        connection.close()
+        return None
+    return connection
+
+
+def session_tree_cost(home_dir: Path, session_id: str) -> float | None:
+    db_path = local_opencode_db_path(home_dir)
+    if db_path is None:
+        return None
+    connection = _connect_opencode_db(db_path)
+    if connection is None:
+        return None
+    try:
         rows = connection.execute("SELECT id, parent_id, cost FROM session_v2").fetchall()
     except sqlite3.Error:
         return None
@@ -103,13 +131,10 @@ def session_root_role(home_dir: Path, session_id: str) -> str | None:
     db_path = local_opencode_db_path(home_dir)
     if db_path is None:
         return None
-    uri = "file:" + quote(str(db_path)) + "?mode=ro"
-    try:
-        connection = sqlite3.connect(uri, uri=True)
-    except sqlite3.Error:
+    connection = _connect_opencode_db(db_path)
+    if connection is None:
         return None
     try:
-        connection.execute("PRAGMA query_only = ON")
         session_row = connection.execute("SELECT parent_id FROM session_v2 WHERE id = ?", (session_id,)).fetchone()
         if session_row is None or session_row[0] is not None:
             return None
@@ -132,33 +157,36 @@ def session_subagent_resumes(home_dir: Path, session_id: str) -> frozenset[tuple
     pairs: set[tuple[str, str]] = set()
     before: str | None = None
     resumed = False
+    connection = _connect_opencode_db(db_path)
+    if connection is None:
+        return frozenset()
     try:
-        with closing(sqlite3.connect("file:" + quote(str(db_path)) + "?mode=ro", uri=True)) as db:
-            db.execute("PRAGMA query_only = ON")
-            root = db.execute("SELECT parent_id FROM session_v2 WHERE id = ?", (session_id,)).fetchone()
-            if root is None or root[0] is not None:
-                return frozenset()
-            rows = db.execute(
-                "SELECT id, type, CASE WHEN type = 'synthetic' THEN data END "
-                "FROM session_message WHERE session_id = ? ORDER BY seq",
-                (session_id,),
-            )
-            for row_id, row_type, raw in rows:
-                if row_type == "user":
-                    before, resumed = None, False
-                elif row_type == "synthetic" and isinstance(raw, str):
-                    try:
-                        meta = json.loads(raw).get("metadata", {})
-                    except (AttributeError, ValueError):
-                        continue
-                    if isinstance(meta, dict) and (meta.get("source"), meta.get("state")) == ("subagent", "completed"):
-                        resumed = True
-                elif row_type == "assistant" and isinstance(row_id, str) and row_id:
-                    if resumed and before is not None:
-                        pairs.add((before, row_id))
-                    before, resumed = row_id, False
+        root = connection.execute("SELECT parent_id FROM session_v2 WHERE id = ?", (session_id,)).fetchone()
+        if root is None or root[0] is not None:
+            return frozenset()
+        rows = connection.execute(
+            "SELECT id, type, CASE WHEN type = 'synthetic' THEN data END "
+            "FROM session_message WHERE session_id = ? ORDER BY seq",
+            (session_id,),
+        )
+        for row_id, row_type, raw in rows:
+            if row_type == "user":
+                before, resumed = None, False
+            elif row_type == "synthetic" and isinstance(raw, str):
+                try:
+                    meta = json.loads(raw).get("metadata", {})
+                except (AttributeError, ValueError):
+                    continue
+                if isinstance(meta, dict) and (meta.get("source"), meta.get("state")) == ("subagent", "completed"):
+                    resumed = True
+            elif row_type == "assistant" and isinstance(row_id, str) and row_id:
+                if resumed and before is not None:
+                    pairs.add((before, row_id))
+                before, resumed = row_id, False
     except sqlite3.Error:
         return frozenset()
+    finally:
+        connection.close()
     return frozenset(pairs)
 
 
