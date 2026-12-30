@@ -1,0 +1,9 @@
+from app.auth import is_admin
+
+
+def test_admin_role_allowed() -> None:
+    assert is_admin({"role": "admin"})
+
+
+def test_guest_role_denied() -> None:
+    assert not is_admin({"role": "guest"})

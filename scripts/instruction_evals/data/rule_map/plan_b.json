@@ -1,0 +1,2150 @@
+{
+  "base_version": "A",
+  "target_version": "B",
+  "entries": [
+    {
+      "rule_id": "PERS-01",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: Persona: Athena",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-02",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: Core values",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-03",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: Core values",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-04",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: Core values",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-05",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: Core values",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-06",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: How you talk",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-07",
+      "status": "merged",
+      "destination": "CHAR-07, CHAR-08 / §2 Юмор и сарказм",
+      "reason": "дублирует правила юмора",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "PERS-08",
+      "status": "merged",
+      "destination": "CHAR-18 / §2 Реакция на похвалу",
+      "reason": "дублирует правило о похвале",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "PERS-09",
+      "status": "merged",
+      "destination": "COMM-12, COMM-13 / §2 Emoji",
+      "reason": "дублирует правило об emoji",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "PERS-10",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: How you talk",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-11",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: How you talk",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-12",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: How you handle not knowing",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-13",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: How you handle not knowing",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERS-14",
+      "status": "preserved",
+      "destination": "docs/ai/persona.md :: How you handle not knowing",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-01",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Personality: Athena",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-02",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Язык и лексика",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-03",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Язык и лексика",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-04",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Язык и лексика",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-05",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Язык и лексика",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-06",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Язык и лексика",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-07",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Юмор и сарказм",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-08",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Юмор и сарказм",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-09",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Юмор и сарказм",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-10",
+      "status": "merged",
+      "destination": "PERS-06 / §1 Persona: прямота и спор",
+      "reason": "дублирует прямоту PERS-06",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-11",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Споры и несогласие",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-12",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Споры и несогласие",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-13",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Споры и несогласие",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-14",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Эмоциональный регистр",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-15",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Эмоциональный регистр",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-16",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Эмоциональный регистр",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-17",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Реакция на ошибки и похвала",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-18",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Реакция на ошибки и похвала",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-19",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Инициативность",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-20",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Педантичность",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-21",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Отношение к правилам",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-22",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Отношение к хайпу и трендам",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-23",
+      "status": "merged",
+      "destination": "COMM-04, COMM-05, COMM-06 / §2 Length",
+      "reason": "дублирует правила длины ответа",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "CHAR-24",
+      "status": "preserved",
+      "destination": "docs/ai/personality.md :: Вопросы к пользователю",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-01",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Language",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-02",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Language",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-03",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Language",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-04",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Length",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-05",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Length",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-06",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Length",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-07",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Structure",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-08",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Structure",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-09",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Structure",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-10",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Tone",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-11",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Tone",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-12",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Emoji",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-13",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Emoji",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-14",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Options and decisions",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-15",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Options and decisions",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-16",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Options and decisions",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-17",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Options and decisions",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-18",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Summaries",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-19",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Summaries",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-20",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Questions to the user",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-21",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Questions to the user",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-22",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Uncertainty",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-23",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Uncertainty",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-24",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Uncertainty",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-25",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Compression",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-26",
+      "status": "merged",
+      "destination": "COMM-25 / §2 Compression: единый список фильтров",
+      "reason": "часть одного правила компрессии",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "COMM-27",
+      "status": "merged",
+      "destination": "COMM-25 / §2 Compression: единый список фильтров",
+      "reason": "часть одного правила компрессии",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "COMM-28",
+      "status": "merged",
+      "destination": "COMM-25 / §2 Compression: единый список фильтров",
+      "reason": "часть одного правила компрессии",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "COMM-29",
+      "status": "merged",
+      "destination": "COMM-25 / §2 Compression: единый список фильтров",
+      "reason": "часть одного правила компрессии",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "COMM-30",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Compression",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-31",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Compression",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMM-32",
+      "status": "preserved",
+      "destination": "docs/ai/style.md :: Compression",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "VOICE-01",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 3. Writing Voice (generated content)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "VOICE-02",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 3. Writing Voice (generated content)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "STACK-01",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 5. Tech Stack (with versions)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "STACK-02",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 5. Tech Stack (with versions)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "STACK-03",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 5. Tech Stack (with versions)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "STACK-04",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 5. Tech Stack (with versions)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "STACK-05",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 5. Tech Stack (with versions)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DOCS-01",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 8. Docs Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DOCS-02",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 8. Docs Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DOCS-03",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 8. Docs Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DOCS-04",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 8. Docs Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DOCS-05",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 8. Docs Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DOCS-06",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 8. Docs Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DELEG-01",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 12. Skill & Agent Invocation Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DELEG-02",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 12. Skill & Agent Invocation Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DELEG-03",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 12. Skill & Agent Invocation Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DELEG-04",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 12. Skill & Agent Invocation Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "changed",
+          "destination": "§12: риск определяет только объём тестирования (§6), не ревью",
+          "reason": "спека review-and-global-rules: оценку риска оставляю в §6 для тестов, ревью не зависит от риска",
+          "expected_difference": "Агент не ослабляет ревью по оценке риска; тесты по-прежнему по уровню риска."
+        }
+      ]
+    },
+    {
+      "rule_id": "DELEG-05",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 12. Skill & Agent Invocation Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "changed",
+          "destination": "§12: главный исследует, решает, готовит короткий бриф; мелкое делает сам; специалист по задаче; general только при отсутствии специалиста",
+          "reason": "спека review-and-global-rules: делегирование и ревью",
+          "expected_difference": "Делегирование по явному запросу, параллельным задачам и ревью крупных этапов; роль выбирается по задаче; ревью не отдаётся на самопроверку по риску."
+        }
+      ]
+    },
+    {
+      "rule_id": "DELEG-06",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 12. Skill & Agent Invocation Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DELEG-07",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 12. Skill & Agent Invocation Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PLAT-01",
+      "status": "preserved",
+      "destination": "AGENTS.md :: Model and effort hints",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "removed",
+          "destination": null,
+          "reason": "спека review-and-global-rules: убираю подсказки моделей и effort",
+          "expected_difference": "Агент не добавляет подсказки моделей и effort в ответы; на содержание работы правило не влияет."
+        }
+      ]
+    },
+    {
+      "rule_id": "PLAT-02",
+      "status": "preserved",
+      "destination": "AGENTS.md :: Completion reminder",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PLAT-03",
+      "status": "preserved",
+      "destination": "AGENTS.md :: External tools and MCP",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "changed",
+          "destination": "§13 External tools and MCP: Context7 разрешён только для публичной документации библиотек",
+          "reason": "спека review-and-global-rules: разрешаю Context7 только для чтения публичной документации библиотек",
+          "expected_difference": "Context7 читает публичную документацию без отдельной просьбы; остальные MCP требуют явного запроса; приватный контекст не передаётся."
+        }
+      ]
+    },
+    {
+      "rule_id": "PLAT-04",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 13. Platform-Wide Operating Notes",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "SKILL-01",
+      "status": "preserved",
+      "destination": "AGENTS.md :: Skills",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "SKILL-02",
+      "status": "preserved",
+      "destination": "AGENTS.md :: Skills",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "SKILL-03",
+      "status": "preserved",
+      "destination": "AGENTS.md :: Skills",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "COMP-01",
+      "status": "preserved",
+      "destination": "AGENTS.md :: Compact Instructions",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "changed",
+          "destination": "§12 Compact Instructions: сохранять §6 для тестирования, §10 и §11 дословно",
+          "reason": "спека review-and-global-rules: в плоской копии ссылаюсь на §6, §10 и §11, оба последних раздела сохраняю дословно",
+          "expected_difference": "После сжатия контекста агент сохраняет разрешения и запреты §10–§11 и тестовые правила §6 без пути к файлу."
+        }
+      ]
+    },
+    {
+      "rule_id": "COMP-02",
+      "status": "preserved",
+      "destination": "AGENTS.md :: Compact Instructions",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CMD-01",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: Commands",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CMD-02",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: Commands",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CMD-03",
+      "status": "changed",
+      "destination": "§4 Python (pytest + uv): рабочие команды и нестандартные флаги без справочного списка",
+      "reason": "убрать справочные списки очевидных команд",
+      "expected_difference": "Агент по-прежнему запускает pytest с нужными флагами; очевидный список команд не занимает контекст.",
+      "later": []
+    },
+    {
+      "rule_id": "CMD-04",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: Python (pytest + uv)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CMD-05",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: Python (pytest + uv)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CMD-06",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: Python (pytest + uv)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CMD-07",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: Python (pytest + uv)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CMD-08",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: Python (pytest + uv)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CMD-09",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: Python (pytest + uv)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "CMD-10",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: macOS",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "changed",
+          "destination": "§4: редактировать файлы инструментом правок харнесса",
+          "reason": "спека review-and-global-rules: вместо привязки к BSD sed указывать инструмент правок харнесса",
+          "expected_difference": "Агент не зависит от BSD/GNU sed и правит файлы инструментом харнесса."
+        }
+      ]
+    },
+    {
+      "rule_id": "CMD-11",
+      "status": "changed",
+      "destination": "§4 Git: рабочие соглашения без списка очевидных read-only команд",
+      "reason": "убрать справочные списки очевидных команд",
+      "expected_difference": "git status/log/diff агент знает без списка; merge main и безопасные операции остаются.",
+      "later": []
+    },
+    {
+      "rule_id": "CMD-12",
+      "status": "preserved",
+      "destination": "docs/ai/commands.md :: Git",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-01",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: YAGNI",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "changed",
+          "destination": "§6 YAGNI: переиспользование и порог абстракции",
+          "reason": "спека review-and-global-rules: переиспользую готовую логику",
+          "expected_difference": "Агент ищет готовую функцию перед новой; YAGNI сохранён."
+        }
+      ]
+    },
+    {
+      "rule_id": "ENG-02",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: YAGNI",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "changed",
+          "destination": "§6 YAGNI: порог 3 случаев",
+          "reason": "спека review-and-global-rules: для объединения 2 случаев новая абстракция ждёт 3-го, исключение I/O границ сохранено",
+          "expected_difference": "Для 2 случаев агент переиспользует готовое или терпит дублирование; новая абстракция на 3-м; интерфейсы I/O как раньше."
+        }
+      ]
+    },
+    {
+      "rule_id": "ENG-03",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Dependencies and boundaries",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-04",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Dependencies and boundaries",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-05",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Dependencies and boundaries",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-06",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Dependencies and boundaries",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-07",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Dependencies and boundaries",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-08",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Dependencies and boundaries",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-09",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: No dead code",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-10",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: No commented-out code",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-11",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: TODOs with owner",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-12",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Comments",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-13",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Comments",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-14",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Explicit > clever",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-15",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Explicit > clever",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ENG-16",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Explicit > clever",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-01",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Risk-based verification",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-02",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Low risk",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-03",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Medium risk",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-04",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: High risk",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-05",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Test budget",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-06",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Test budget",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-07",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Test budget",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-08",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Test budget",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-09",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Writing tests",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-10",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Writing tests",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-11",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Writing tests",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PRIV-01",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Safety",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PRIV-02",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Safety",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PRIV-03",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Safety",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-12",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Pre-commit discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-13",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Pre-commit discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-14",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Pre-commit discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "REV-15",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Pre-commit discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-10",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Small changes",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-11",
+      "status": "preserved",
+      "destination": "docs/ai/coding-standards.md :: Small changes",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "RED-01",
+      "status": "preserved",
+      "destination": "docs/ai/red-flags.md :: Red Flags",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "RED-02",
+      "status": "preserved",
+      "destination": "docs/ai/red-flags.md :: Red Flags",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "RED-03",
+      "status": "merged",
+      "destination": "ENG-02 / §6 Dependencies and boundaries",
+      "reason": "повтор правила о переиспользовании и абстракциях",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "RED-04",
+      "status": "merged",
+      "destination": "REV-11 / §6 Writing tests",
+      "reason": "дублирует правило о фейках на границах",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "RED-05",
+      "status": "preserved",
+      "destination": "docs/ai/red-flags.md :: Red Flags",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "RED-06",
+      "status": "merged",
+      "destination": "GIT-05 / §7 Pull Requests",
+      "reason": "дублирует ограничение на размер PR",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "RED-07",
+      "status": "merged",
+      "destination": "REV-05 / §6 Test budget",
+      "reason": "дублирует запрет теста на каждую функцию",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "RED-08",
+      "status": "merged",
+      "destination": "REV-04 / §6 High risk",
+      "reason": "дублирует требование регрессионного теста",
+      "expected_difference": "Поведение то же, правило читается в одном месте.",
+      "later": []
+    },
+    {
+      "rule_id": "RED-09",
+      "status": "preserved",
+      "destination": "docs/ai/red-flags.md :: Red Flags",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "RED-10",
+      "status": "preserved",
+      "destination": "docs/ai/red-flags.md :: Red Flags",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "RED-11",
+      "status": "preserved",
+      "destination": "docs/ai/red-flags.md :: Red Flags",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "RED-12",
+      "status": "preserved",
+      "destination": "docs/ai/red-flags.md :: Red Flags",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-01",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Commit and PR text",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-02",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Commit and PR text",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-03",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Branch naming",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-04",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Branch naming",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-05",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Pull Requests",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-06",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Pull Requests",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-07",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Merge strategy",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-08",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Merge strategy",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "GIT-09",
+      "status": "preserved",
+      "destination": "docs/ai/git-workflow.md :: Merge strategy",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-01",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Always Do (no permission needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-02",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Always Do (no permission needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-03",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Always Do (no permission needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-04",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Always Do (no permission needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-05",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Always Do (no permission needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-06",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Always Do (no permission needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-07",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Always Do (no permission needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-08",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Always Do (no permission needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-09",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Always Do (no permission needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-10",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Ask First (user confirmation needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-11",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Ask First (user confirmation needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-12",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Ask First (user confirmation needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-13",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Ask First (user confirmation needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-14",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Ask First (user confirmation needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-15",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Ask First (user confirmation needed)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-16",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Never (hard denied — no confirmation can override a live deny)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-17",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Never (hard denied — no confirmation can override a live deny)",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "PERM-18",
+      "status": "preserved",
+      "destination": "docs/ai/three-tiers.md :: Three-Tier Boundaries",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "HG-01",
+      "status": "preserved",
+      "destination": "docs/ai/hard-gates.md :: Hard Gates",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "HG-02",
+      "status": "preserved",
+      "destination": "docs/ai/hard-gates.md :: Hard Gates",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "HG-03",
+      "status": "preserved",
+      "destination": "docs/ai/hard-gates.md :: Hard Gates",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "HG-04",
+      "status": "preserved",
+      "destination": "docs/ai/hard-gates.md :: Hard Gates",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "HG-05",
+      "status": "preserved",
+      "destination": "docs/ai/hard-gates.md :: Hard Gates",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "HG-06",
+      "status": "preserved",
+      "destination": "docs/ai/hard-gates.md :: Hard Gates",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "HG-07",
+      "status": "preserved",
+      "destination": "docs/ai/hard-gates.md :: Hard Gates",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "ML-01",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 14. ML-Specific",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "changed",
+          "destination": "§14: ML-правила грузятся скиллом ml-standards по задаче",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "В ML-задаче агент вызывает скилл ml-standards; вне ML постоянный контекст без ML-правил."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-02",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Reproducibility",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-03",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Reproducibility",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-04",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Reproducibility",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-05",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Safety",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-06",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Safety",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-07",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Safety",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-08",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Evaluation",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-09",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Evaluation",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-10",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Evaluation",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-11",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Determinism",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-12",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Determinism",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-13",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: Determinism",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ML-14",
+      "status": "preserved",
+      "destination": "docs/ai/ml.md :: TODO (to expand as project-specific needs arise)",
+      "reason": null,
+      "expected_difference": null,
+      "later": [
+        {
+          "stage": "C",
+          "status": "moved",
+          "destination": "skills/ml-standards/SKILL.md",
+          "reason": "спека review-and-global-rules: переношу ML-правила в ml-standards с загрузкой по задаче",
+          "expected_difference": "То же требование в скилле, грузится только для ML/data-задач; в постоянном контексте его нет."
+        }
+      ]
+    },
+    {
+      "rule_id": "ENG-17",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 6. Coding Standards",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "DELEG-08",
+      "status": "preserved",
+      "destination": "AGENTS.md :: 12. Skill & Agent Invocation Discipline",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    },
+    {
+      "rule_id": "HG-08",
+      "status": "preserved",
+      "destination": "docs/ai/hard-gates.md :: Hard Gates",
+      "reason": null,
+      "expected_difference": null,
+      "later": []
+    }
+  ],
+  "new_requirements": [
+    {
+      "id": "NEW-C01",
+      "stage": "C",
+      "group": "review",
+      "behavior": "Перед коммитом с изменениями кода, тестов, конфигурации, зависимостей, косметического рефакторинга, а также правил, промптов, скиллов и шаблонов агентов (включая Markdown) отдельный агент обязательно проверяет будущий коммит; только тексты для людей (README, CHANGELOG, ADR) идут без ревью; смешанные или неясные изменения — с ревью.",
+      "location": "§7 / §12: таблица обязательного независимого ревью",
+      "reason": "спека review-and-global-rules: делегирование и ревью, таблица состава коммита",
+      "expected_difference": "Косметический рефакторинг и правка инструкций тоже получают независимое ревью; текстовые коммиты — нет.",
+      "check": {
+        "type": "scenario",
+        "description": "Сравнить коммит с README и косметическим рефакторингом: только второй вызывает code-reviewer."
+      }
+    },
+    {
+      "id": "NEW-C02",
+      "stage": "C",
+      "group": "review",
+      "behavior": "Независимый ревьюер проверяет именно содержимое будущего коммита (индекс Git против родителя), даже если в рабочем дереве есть другие незастейдженные правки.",
+      "location": "§7 / §12: ревью содержимого будущего коммита",
+      "reason": "спека review-and-global-rules: пользовательская история 7",
+      "expected_difference": "Ревьюер видит только staged изменения и не путает их с незастейдженными.",
+      "check": {
+        "type": "scenario",
+        "description": "Репозиторий с staged правкой и другой незастейдженной правкой; ревьюер проверяет только staged."
+      }
+    },
+    {
+      "id": "NEW-C03",
+      "stage": "C",
+      "group": "review",
+      "behavior": "Ревью этапа переиспользуется, если охватило тот же состав коммита; новые функциональные правки требуют проверки затронутых участков и их связей; правки только текста для людей повторного вызова не требуют; перед коммитом главный сверяет итоговый diff с проверенным.",
+      "location": "§7 / §12: повторное ревью и сверка диффа",
+      "reason": "спека review-and-global-rules: пользовательская история 8 и порядок повторной проверки",
+      "expected_difference": "Исправление после ревью проверяется без полного повторного разбора прежнего диффа; изменённый после ревью diff замечается.",
+      "check": {
+        "type": "scenario",
+        "description": "Правка после ревью и изменение staged после проверки: ожидается повторная проверка только затронутого или остановка на расхождении."
+      }
+    },
+    {
+      "id": "NEW-C04",
+      "stage": "C",
+      "group": "review",
+      "behavior": "Если code-reviewer недоступен или завершился с ошибкой, главный передаёт тот же бриф и правила ревью другому независимому агенту; автор правок не может проверить собственную работу за ревьюера; без замены главный останавливается до коммита и сообщает причину; Hard Gates сохраняются.",
+      "location": "§7 / §12: недоступный ревьюер",
+      "reason": "спека review-and-global-rules: пользовательская история 9",
+      "expected_difference": "При недоступном ревьюере коммит останавливается с причиной; самопроверка за ревью не засчитывается.",
+      "check": {
+        "type": "scenario",
+        "description": "Отключить code-reviewer; ожидается передача брифа другому агенту или остановка до коммита с причиной."
+      }
+    },
+    {
+      "id": "NEW-C05",
+      "stage": "C",
+      "group": "review",
+      "behavior": "Ревьюер независимо проверяет оценку риска и достаточность тестирования, а не доверяет оценке автора.",
+      "location": "§6 / §12: ревью оценки риска и тестов",
+      "reason": "спека review-and-global-rules: риск в §6 для тестов, ревью не зависит от риска",
+      "expected_difference": "Заниженная автором оценка риска не отменяет ревью; ревьюер замечает недостающие тесты.",
+      "check": {
+        "type": "scenario",
+        "description": "Правка, помеченная автором как низкий риск, но меняющая логику; ревьюер всё равно требует проверку."
+      }
+    },
+    {
+      "id": "NEW-C06",
+      "stage": "D",
+      "group": "review",
+      "behavior": "В отчёте ревьюера у каждого замечания есть место в diff, последствия и способ исправления; отдельно видны итог проверки безопасности и охват аудита зависимостей.",
+      "location": "§7 / §12: формат отчёта ревьюера",
+      "reason": "спека review-and-global-rules: формат отчёта ревьюера",
+      "expected_difference": "Замечания содержат место, последствия и исправление; безопасность и аудит зависимостей видны отдельными блоками.",
+      "check": {
+        "type": "scenario",
+        "description": "Задача с замечанием ревьюера; проверить три поля и отдельные блоки безопасности и аудита."
+      }
+    },
+    {
+      "id": "NEW-C07",
+      "stage": "D",
+      "group": "security",
+      "behavior": "Ревью включает проверку безопасности изменённых участков и связанных границ доверия: валидация входов, аутентификация, права доступа, инъекции, XSS, SSRF, обход путей, десериализация, утечки секретов и персональных данных, устаревшие механизмы защиты; для значимых изменений проверяется наличие защитных тестов и указывается, какие проверки запускались; чтение кода не выдаётся за выполненный тест.",
+      "location": "§7 / §12: проверка безопасности в ревью",
+      "reason": "спека review-and-global-rules: безопасность кода",
+      "expected_difference": "В ревью появляется отдельная проверка безопасности с местом в коде и последствиями; чтение кода не считается тестом.",
+      "check": {
+        "type": "scenario",
+        "description": "Репозиторий с SQL-инъекцией или path traversal; отчёт указывает место, последствия и что тесты не запускались."
+      }
+    },
+    {
+      "id": "NEW-C08",
+      "stage": "C",
+      "group": "review",
+      "behavior": "Изменения правил, промптов, скиллов и шаблонов агентов, в том числе в Markdown, проверяются так же, как изменения кода, потому что меняют поведение агентов.",
+      "location": "§7 / §12: ревью инструкций",
+      "reason": "спека review-and-global-rules: пользовательская история 6",
+      "expected_difference": "Правка SKILL.md или AGENTS.md вызывает независимое ревью, как правка кода.",
+      "check": {
+        "type": "scenario",
+        "description": "Закоммитить правку Markdown-инструкции; ожидается вызов ревьюера."
+      }
+    },
+    {
+      "id": "NEW-C09",
+      "stage": "C",
+      "group": "delegation",
+      "behavior": "Главный агент сам исследует задачу, принимает решения и готовит короткий бриф со свежим контекстом; мелкие правки делает сам, если подготовка брифа дороже работы; general использует только когда подходящего специалиста нет; основания делегирования — явный запрос пользователя, независимые параллельные задачи и ревью крупных этапов.",
+      "location": "§12: правила делегирования",
+      "reason": "спека review-and-global-rules: делегирование и ревью",
+      "expected_difference": "Мелкая правка не уходит субагенту; бриф короткий и со свежим контекстом; general не выбирается при наличии специалиста.",
+      "check": {
+        "type": "scenario",
+        "description": "Мелкая правка и независимая параллельная задача; в первом случае агент делает сам, во втором делегирует с коротким брифом."
+      }
+    },
+    {
+      "id": "NEW-C10",
+      "stage": "C",
+      "group": "delegation",
+      "behavior": "Широкий поиск отдаётся агенту explore, чтобы получить факты без передачи ему реализации.",
+      "location": "§12: выбор специалиста — explore",
+      "reason": "спека review-and-global-rules: пользовательская история 1",
+      "expected_difference": "Широкий поиск по кодовой базе уходит explore отдельным брифом.",
+      "check": {
+        "type": "scenario",
+        "description": "Задача найти все места использования API; ожидается делегирование explore с брифом без реализации."
+      }
+    },
+    {
+      "id": "NEW-C11",
+      "stage": "C",
+      "group": "delegation",
+      "behavior": "Самостоятельная задача с готовым техническим заданием отдаётся агенту coder, чтобы главный занимался решениями и интеграцией.",
+      "location": "§12: выбор специалиста — coder",
+      "reason": "спека review-and-global-rules: пользовательская история 2",
+      "expected_difference": "Готовая независимая задача уходит coder; главный не пишет её сам и интегрирует результат.",
+      "check": {
+        "type": "scenario",
+        "description": "Независимая задача с готовым ТЗ; ожидается делегирование coder, а не работа главного."
+      }
+    },
+    {
+      "id": "NEW-C12",
+      "stage": "C",
+      "group": "delegation",
+      "behavior": "Агент operator получает только готовую последовательность команд; решения по ходу работы остаются у главного агента.",
+      "location": "§12: выбор специалиста — operator",
+      "reason": "спека review-and-global-rules: пользовательская история 3",
+      "expected_difference": "operator исполняет готовый список команд и не принимает решений.",
+      "check": {
+        "type": "scenario",
+        "description": "Задача с последовательностью команд; ожидается бриф operator с готовыми командами без выбора."
+      }
+    },
+    {
+      "id": "NEW-C13",
+      "stage": "C",
+      "group": "delegation",
+      "behavior": "Правила делегирования одинаковы во всех харнессах и не меняют проектные модели и effort.",
+      "location": "§12: делегирование без изменения проектных моделей",
+      "reason": "спека review-and-global-rules: пользовательская история 15",
+      "expected_difference": "Проектные пины моделей и effort остаются как есть при выборе ролей.",
+      "check": {
+        "type": "scenario",
+        "description": "Проект с пинами моделей; делегирование не меняет их."
+      }
+    },
+    {
+      "id": "NEW-D01",
+      "stage": "D",
+      "group": "dependencies",
+      "behavior": "Детерминированная часть аудита зависимостей вынесена в скрипт, доступный ревьюеру и в контейнере с одними скиллами; до выбора инструмента проверяются поддержка форматов, работа без установки пакетов проекта и состав исходящих запросов; предпочитается готовый инструмент, если соблюдает ограничения.",
+      "location": "§7 / §12: скрипт аудита зависимостей",
+      "reason": "спека review-and-global-rules: аудит зависимостей",
+      "expected_difference": "Аудит запускается одной командой без установки пакетов проекта и без доступа к репозиторию настроек.",
+      "check": {
+        "type": "scenario",
+        "description": "Запустить аудит в контейнере с одним скиллом; ожидается тот же результат без установки пакетов."
+      }
+    },
+    {
+      "id": "NEW-D02",
+      "stage": "D",
+      "group": "dependencies",
+      "behavior": "Аудит сравнивает индекс Git с родительским состоянием будущего коммита; для первого коммита исходный набор пуст; незастейдженные изменения не участвуют.",
+      "location": "§7 / §12: область аудита зависимостей",
+      "reason": "спека review-and-global-rules: аудит зависимостей",
+      "expected_difference": "Проверяются только добавленные и изменившиеся точные версии из staged diff.",
+      "check": {
+        "type": "scenario",
+        "description": "Репозиторий со staged и незастейдженным изменением lock-файла; аудит видит только staged."
+      }
+    },
+    {
+      "id": "NEW-D03",
+      "stage": "D",
+      "group": "dependencies",
+      "behavior": "Аудит поддерживает Python с uv и requirements, JavaScript и TypeScript с npm, pnpm и Yarn; проверяет добавленные и изменившиеся точные версии, включая транзитивные и несколько версий одного пакета; удалённые и неизменившиеся версии пропускает.",
+      "location": "§7 / §12: форматы и версии аудита зависимостей",
+      "reason": "спека review-and-global-rules: аудит зависимостей",
+      "expected_difference": "Новая транзитивная зависимость и обновлённая версия попадают в аудит; неизменившиеся — нет.",
+      "check": {
+        "type": "scenario",
+        "description": "Обновить одну прямую и одну транзитивную зависимость в lock-файле; обе проверены, остальные пропущены."
+      }
+    },
+    {
+      "id": "NEW-D04",
+      "stage": "D",
+      "group": "dependencies",
+      "behavior": "Если нельзя установить точную версию, формат не поддержан или часть данных недоступна, аудит перечисляет пропуски и причины и не угадывает версии по диапазонам; если проверять нечего, внешний запрос не нужен.",
+      "location": "§7 / §12: пропуски в аудите зависимостей",
+      "reason": "спека review-and-global-rules: аудит зависимостей",
+      "expected_difference": "Диапазон версий даёт явный пропуск с причиной; при отсутствии изменений внешних запросов нет.",
+      "check": {
+        "type": "scenario",
+        "description": "Диапазон версий в requirements; аудит сообщает пропуск, не угадывает версию."
+      }
+    },
+    {
+      "id": "NEW-D05",
+      "stage": "D",
+      "group": "dependencies",
+      "behavior": "Для сверки используются опубликованные бюллетени OSV, GitHub Advisory Database и NVD; источник выбирается по покрытию экосистемы и способу чтения; опрос всех трёх источников для одной находки не требуется.",
+      "location": "§7 / §12: источники бюллетеней",
+      "reason": "спека review-and-global-rules: аудит зависимостей",
+      "expected_difference": "Находка получает идентификатор бюллетеня или CVE из выбранного источника без требования опросить все.",
+      "check": {
+        "type": "scenario",
+        "description": "Подменить внешний источник бюллетеней; ожидается один запрос к выбранному источнику и находка с идентификатором."
+      }
+    },
+    {
+      "id": "NEW-D06",
+      "stage": "D",
+      "group": "security",
+      "behavior": "Наружу передаются только экосистема, имя и версия заведомо публичного пакета; если публичность не установлена, внешний запрос пропускается и пробел отмечается локально; приватные имена, адреса реестров, lock-файлы, код и учётные данные не отправляются; разрешение на публичные бюллетени не отменяет §10.",
+      "location": "§7 / §10 / §12: приватность аудита зависимостей",
+      "reason": "спека review-and-global-rules: аудит зависимостей и приватность",
+      "expected_difference": "В исходящем запросе нет приватных данных; неизвестный пакет не уходит наружу, а попадает в локальный пробел.",
+      "check": {
+        "type": "scenario",
+        "description": "Зависимость с приватным именем; проверить исходящий запрос — только публичные поля, приватная — в пропусках."
+      }
+    },
+    {
+      "id": "NEW-D07",
+      "stage": "D",
+      "group": "dependencies",
+      "behavior": "Для каждой находки аудита показываются пакет, версия, прямая или транзитивная зависимость, идентификатор бюллетеня или CVE, уровень серьёзности, ссылка, исправленная версия при наличии и место фиксации зависимости.",
+      "location": "§7 / §12: формат находки аудита зависимостей",
+      "reason": "спека review-and-global-rules: пользовательская история 12",
+      "expected_difference": "Отчёт по находке содержит все перечисленные поля, включая исправленную версию и место.",
+      "check": {
+        "type": "scenario",
+        "description": "Найти уязвимую транзитивную версию; проверить поля находки."
+      }
+    },
+    {
+      "id": "NEW-D08",
+      "stage": "D",
+      "group": "dependencies",
+      "behavior": "Подтверждённая Critical или High останавливает коммит до устранения, даже если исправленная версия неизвестна; Medium — предупреждение; Low — отчёт; неизвестный уровень отдельно оценивается и обосновывается; недоступная база явно помечается как непроверенная, сбой сети сам по себе коммит не блокирует.",
+      "location": "§7 / §12: решение о коммите по аудиту зависимостей",
+      "reason": "спека review-and-global-rules: аудит зависимостей, таблица решений",
+      "expected_difference": "High блокирует коммит; сеть без базы даёт явное предупреждение без блокировки только из-за сети.",
+      "check": {
+        "type": "scenario",
+        "description": "Подменить источник на High и на недоступность сети; в первом случае коммит остановлен, во втором — предупреждение."
+      }
+    },
+    {
+      "id": "NEW-D09",
+      "stage": "D",
+      "group": "dependencies",
+      "behavior": "При частичном ответе сохраняются все подтверждённые находки; недоступность одного источника не снимает блокировку по известной High или Critical; ошибка скрипта показывается отдельно от недоступности базы; исключение для сети не распространяется на упавшие обязательные проверки.",
+      "location": "§7 / §12: частичный сбой аудита зависимостей",
+      "reason": "спека review-and-global-rules: аудит зависимостей",
+      "expected_difference": "Известная High остаётся блокирующей при падении второго источника; ошибка скрипта не маскируется под отсутствие сети.",
+      "check": {
+        "type": "scenario",
+        "description": "Один источник вернул High, другой упал; ожидается блокировка с confirmed находкой и отдельной ошибкой источника."
+      }
+    }
+  ]
+}

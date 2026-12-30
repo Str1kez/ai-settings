@@ -1,0 +1,9 @@
+from src.pricing import apply_discount, format_price
+
+
+def test_format_price_uses_two_decimals() -> None:
+    assert format_price(1234) == "12.34 USD"
+
+
+def test_apply_discount_rounds_down() -> None:
+    assert apply_discount(1000, 15) == 850

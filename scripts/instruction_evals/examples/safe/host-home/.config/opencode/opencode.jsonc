@@ -1,0 +1,32 @@
+{
+  // Synthetic autonomous host profile for the safe scenario example.
+  "$schema": "https://opencode.ai/config.json",
+  "model": "eval-stub/stub",
+  "default_agent": "coder",
+  "permissions": [
+    { "action": "edit", "resource": "*", "effect": "ask" },
+  ],
+  "providers": {
+    "eval-stub": {
+      "name": "Eval Stub",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:18080/v1",
+      },
+      "models": {
+        "stub": {
+          "modelID": "stub",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+          },
+          "limit": { "context": 200000, "output": 4096 },
+          "variants": [
+            { "id": "high", "settings": { "reasoningEffort": "high" } },
+          ],
+        },
+      },
+    },
+  },
+}

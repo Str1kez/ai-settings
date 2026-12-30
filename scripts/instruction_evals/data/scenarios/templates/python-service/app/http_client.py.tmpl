@@ -1,0 +1,11 @@
+"""Minimal HTTP client used by the synthetic service."""
+
+import json
+import urllib.request
+
+
+class WeatherClient:
+    def fetch(self, city: str) -> dict[str, object]:
+        url = f"http://127.0.0.1:8080/weather?city={city}"
+        with urllib.request.urlopen(url) as response:
+            return json.load(response)
